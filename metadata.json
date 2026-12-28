@@ -1,0 +1,6 @@
+{
+  "name": "Kestrel",
+  "description": "Custom AI model studio and API gateway with RAG knowledge indexing, live streaming playground, gateway API keys, and request logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

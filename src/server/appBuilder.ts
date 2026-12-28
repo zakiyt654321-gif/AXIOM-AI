@@ -1,0 +1,784 @@
+/**
+ * Axiom Build Mode — pure HTML extraction, summary parsing, and
+ * 100% self-contained Local Engine interactive app generator.
+ */
+
+export interface BuildGenerationResult {
+  title: string;
+  summary: string;
+  html: string;
+  engineUsed: 'cloud' | 'local';
+}
+
+export const BUILDER_SYSTEM_INSTRUCTION = [
+  'You are Axiom Build, an expert web application builder.',
+  'When the user asks to build or modify an app, respond with:',
+  '1. A concise 1-2 sentence plain-English summary of what you built or changed (outside the code block).',
+  '2. Exactly ONE complete, self-contained, runnable HTML5 document inside a ```html ... ``` code block.',
+  '',
+  'Rules for the HTML code:',
+  '- Must be a single self-contained file with inline <style> and <script> (no external CDN scripts, no broken image URLs, no build tools required).',
+  '- Every button, input, form, game control, or interactive widget MUST work completely with real JavaScript logic.',
+  '- Use clean, modern, high-contrast typography and spacing. Default to a crisp light theme unless the user asks for dark mode or a neon/arcade aesthetic.',
+  '- Never use window.alert, window.confirm, or window.prompt; render inline UI feedback instead.',
+  '- When current app code is provided, preserve all existing working features and apply the user requested edits cleanly.',
+].join('\n');
+
+/**
+ * Extracts a clean runnable HTML5 document from LLM output (fenced or raw).
+ * If only an HTML snippet is found, wraps it into a complete document.
+ */
+export function extractRunnableHtml(rawText: string): string | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+
+  // 1. Prefer explicit ```html ... ``` fenced block
+  const htmlFence = trimmed.match(/```(?:html|htm)\s*\n([\s\S]*?)```/i);
+  let candidate = htmlFence ? htmlFence[1].trim() : '';
+
+  // 2. Fallback: generic fenced block containing HTML tags
+  if (!candidate) {
+    const anyFence = trimmed.match(/```\s*\n([\s\S]*?)```/);
+    if (anyFence && /<(?:!doctype|html|head|body|div|main|section|canvas|svg|script|style)\b/i.test(anyFence[1])) {
+      candidate = anyFence[1].trim();
+    }
+  }
+
+  // 3. Fallback: raw <!doctype html> or <html> in response text
+  if (!candidate) {
+    const rawDoc = trimmed.match(/(<!doctype\s+html[\s\S]*<\/html>|<html[\s\S]*<\/html>)/i);
+    if (rawDoc) {
+      candidate = rawDoc[1].trim();
+    }
+  }
+
+  if (!candidate) return null;
+
+  // If it's already a full HTML document, return as-is
+  if (/<!doctype\s+html/i.test(candidate) || /<html[\s>]/i.test(candidate)) {
+    return candidate;
+  }
+
+  // Wrap partial HTML snippet into a clean runnable document
+  return [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '  <meta charset="utf-8" />',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
+    '  <style>',
+    '    * { box-sizing: border-box; }',
+    '    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #FAFAFB; color: #0F172A; padding: 24px; }',
+    '  </style>',
+    '</head>',
+    '<body>',
+    candidate,
+    '</body>',
+    '</html>',
+  ].join('\n');
+}
+
+/**
+ * Extracts a short title from the generated HTML <title> tag or derives one from the prompt.
+ */
+export function extractTitleFromHtml(html: string, fallbackPrompt: string): string {
+  const match = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (match) {
+    const clean = match[1].replace(/\s+/g, ' ').trim();
+    if (clean.length >= 2 && clean.length <= 64) {
+      return clean;
+    }
+  }
+  const cleanedPrompt = fallbackPrompt
+    .replace(/^(?:please\s+)?(?:build|create|make|generate|design|write)\s+(?:me\s+)?(?:a|an|the)?\s*/i, '')
+    .trim();
+  if (!cleanedPrompt) return 'Untitled App';
+  const title = cleanedPrompt.slice(0, 48).trim();
+  return title.charAt(0).toUpperCase() + title.slice(1);
+}
+
+/**
+ * Extracts the human-readable summary outside the fenced code block.
+ */
+export function extractBuildSummary(rawText: string, title: string): string {
+  const withoutCode = rawText
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/<!doctype\s+html[\s\S]*<\/html>/gi, '')
+    .replace(/<html[\s\S]*<\/html>/gi, '')
+    .trim();
+
+  const lines = withoutCode
+    .split('\n')
+    .map((l) => l.replace(/^#+\s*/, '').trim())
+    .filter(Boolean);
+
+  if (lines.length > 0) {
+    const joined = lines.slice(0, 3).join(' ');
+    if (joined.length <= 480) return joined;
+    const cut = joined.slice(0, 480).replace(/\s+\S*$/, '').trim();
+    return cut ? `${cut}…` : joined.slice(0, 480);
+  }
+  return `Built "${title}" and loaded it in the live preview. Click Run anytime or ask for changes.`;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+const ACCENT_MAP: Array<{ pattern: RegExp; color: string; hover: string; name: string }> = [
+  { pattern: /\b(emerald|green|mint)\b/i, color: '#059669', hover: '#047857', name: 'emerald green' },
+  { pattern: /\b(red|crimson|rose)\b/i, color: '#DC2626', hover: '#B91C1C', name: 'crimson red' },
+  { pattern: /\b(purple|violet|indigo)\b/i, color: '#6D28D9', hover: '#5B21B6', name: 'violet' },
+  { pattern: /\b(orange|amber|gold)\b/i, color: '#D97706', hover: '#B45309', name: 'warm amber' },
+  { pattern: /\b(pink|magenta|fuchsia)\b/i, color: '#DB2777', hover: '#BE185D', name: 'rose pink' },
+  { pattern: /\b(teal|cyan)\b/i, color: '#0D9488', hover: '#0F766E', name: 'teal' },
+  { pattern: /\b(blue|cobalt|navy)\b/i, color: '#1D4ED8', hover: '#1E40AF', name: 'cobalt blue' },
+];
+
+/**
+ * Applies clean local edits (dark/light theme, accent colors) onto existing app HTML
+ * when the user is iterating on an already-built app in Local Engine mode.
+ */
+function tryApplyLocalIterativeEdit(prompt: string, currentCode: string): BuildGenerationResult | null {
+  const lower = prompt.toLowerCase();
+  const wantsNewApp = /\b(build|create|make|start)\s+(?:a\s+|an\s+)?new\b/i.test(lower);
+  if (wantsNewApp) return null;
+
+  const changes: string[] = [];
+  let updated = currentCode;
+
+  if (/\b(dark\s*mode|dark\s*theme|make\s+it\s+dark|night\s*mode)\b/i.test(lower)) {
+    const darkPatch = `<style id="axiom-theme-override">body{background:#0B1120!important;color:#F8FAFC!important;}.card,.panel,.box,.app,.board-wrap,.container{background:#111827!important;color:#F8FAFC!important;border-color:#1F2937!important;}input,select,textarea{background:#0F172A!important;color:#F8FAFC!important;border-color:#334155!important;}.muted,.sub,small{color:#94A3B8!important;}</style>`;
+    updated = updated.replace(/<style id="axiom-theme-override">[\s\S]*?<\/style>/i, '');
+    updated = updated.replace(/<\/head>/i, `${darkPatch}\n</head>`);
+    changes.push('switched to dark mode');
+  } else if (/\b(light\s*mode|light\s*theme|make\s+it\s+light|white\s+background)\b/i.test(lower)) {
+    updated = updated.replace(/<style id="axiom-theme-override">[\s\S]*?<\/style>/i, '');
+    changes.push('restored light mode');
+  }
+
+  for (const accent of ACCENT_MAP) {
+    if (accent.pattern.test(lower) && /\b(color|accent|theme|button|make|change|switch|turn)\b/i.test(lower)) {
+      const accentPatch = `<style id="axiom-accent-override">:root{--accent:${accent.color};--accent-hover:${accent.hover};}button.primary,.btn-primary{background:${accent.color}!important;border-color:${accent.color}!important;}button.primary:hover,.btn-primary:hover{background:${accent.hover}!important;}</style>`;
+      updated = updated.replace(/<style id="axiom-accent-override">[\s\S]*?<\/style>/i, '');
+      updated = updated.replace(/<\/head>/i, `${accentPatch}\n</head>`);
+      changes.push(`updated the accent color to ${accent.name}`);
+      break;
+    }
+  }
+
+  if (changes.length === 0) return null;
+
+  const title = extractTitleFromHtml(updated, prompt);
+  return {
+    title,
+    summary: `Updated "${title}" locally: ${changes.join(' and ')}.`,
+    html: updated,
+    engineUsed: 'local',
+  };
+}
+
+function buildPomodoroApp(): BuildGenerationResult {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pomodoro Focus Timer</title>
+  <style>
+    :root { --accent: #1D4ED8; --accent-hover: #1E40AF; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #FAFAFB; color: #0F172A; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+    .app { width: 100%; max-width: 480px; background: #fff; border: 1px solid #E4E7EC; border-radius: 12px; padding: 24px; }
+    h1 { margin: 0 0 4px; font-size: 20px; font-weight: 700; }
+    .sub { margin: 0 0 20px; font-size: 13px; color: #64748B; }
+    .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; background: #F4F5F7; padding: 4px; border-radius: 8px; margin-bottom: 24px; }
+    .mode-btn { border: 0; background: transparent; padding: 8px; border-radius: 6px; font-size: 13px; font-weight: 600; color: #475569; cursor: pointer; }
+    .mode-btn.active { background: #fff; color: #0F172A; box-shadow: 0 1px 2px rgba(15,23,42,.08); }
+    .timer { text-align: center; font-size: 64px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.03em; margin: 12px 0 20px; }
+    .controls { display: flex; gap: 10px; justify-content: center; margin-bottom: 24px; }
+    button.primary { background: var(--accent); color: #fff; border: 0; padding: 10px 24px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.ghost { background: #fff; color: #334155; border: 1px solid #E4E7EC; padding: 10px 18px; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button.ghost:hover { background: #F8FAFC; }
+    .tasks-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; margin-bottom: 10px; border-top: 1px solid #E4E7EC; padding-top: 18px; }
+    .task-form { display: flex; gap: 8px; margin-bottom: 12px; }
+    .task-form input { flex: 1; padding: 9px 12px; border: 1px solid #E4E7EC; border-radius: 8px; font-size: 13px; }
+    ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+    li { display: flex; align-items: center; justify-content: space-between; padding: 9px 12px; border: 1px solid #E4E7EC; border-radius: 8px; font-size: 13px; }
+    li label { display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1; }
+    li.done span { text-decoration: line-through; color: #94A3B8; }
+    .del { border: 0; background: transparent; color: #94A3B8; cursor: pointer; font-size: 14px; }
+    .del:hover { color: #DC2626; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <h1>Pomodoro Focus Timer</h1>
+    <p class="sub">Stay focused in clean work intervals with an integrated task list.</p>
+    <div class="modes">
+      <button class="mode-btn active" data-min="25">Focus 25m</button>
+      <button class="mode-btn" data-min="5">Short 5m</button>
+      <button class="mode-btn" data-min="15">Long 15m</button>
+    </div>
+    <div class="timer" id="display">25:00</div>
+    <div class="controls">
+      <button class="primary" id="toggleBtn">Start</button>
+      <button class="ghost" id="resetBtn">Reset</button>
+    </div>
+    <div class="tasks-head">
+      <span>Session Tasks</span>
+      <span id="sessionsCount" class="sub" style="margin:0">0 completed</span>
+    </div>
+    <form class="task-form" id="taskForm">
+      <input id="taskInput" placeholder="Add a focus task..." required />
+      <button class="primary" type="submit" style="padding:9px 14px">Add</button>
+    </form>
+    <ul id="taskList"></ul>
+  </div>
+  <script>
+    let baseSec = 25 * 60, remaining = baseSec, timerId = null, completedSessions = 0;
+    const display = document.getElementById('display');
+    const toggleBtn = document.getElementById('toggleBtn');
+    const sessionsCount = document.getElementById('sessionsCount');
+    const tasks = [
+      { id: 1, text: 'Outline key deliverables', done: false },
+      { id: 2, text: 'Deep work sprint (25 mins)', done: false }
+    ];
+    function fmt(s) {
+      const m = String(Math.floor(s / 60)).padStart(2, '0');
+      const sec = String(s % 60).padStart(2, '0');
+      return m + ':' + sec;
+    }
+    function renderTimer() { display.textContent = fmt(remaining); }
+    function stopTimer() {
+      if (timerId) { clearInterval(timerId); timerId = null; }
+      toggleBtn.textContent = 'Start';
+    }
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        stopTimer();
+        baseSec = Number(btn.dataset.min) * 60;
+        remaining = baseSec;
+        renderTimer();
+      });
+    });
+    toggleBtn.addEventListener('click', () => {
+      if (timerId) { stopTimer(); return; }
+      toggleBtn.textContent = 'Pause';
+      timerId = setInterval(() => {
+        remaining--;
+        renderTimer();
+        if (remaining <= 0) {
+          stopTimer();
+          completedSessions++;
+          sessionsCount.textContent = completedSessions + ' completed';
+          remaining = baseSec;
+          renderTimer();
+        }
+      }, 1000);
+    });
+    document.getElementById('resetBtn').addEventListener('click', () => {
+      stopTimer();
+      remaining = baseSec;
+      renderTimer();
+    });
+    function renderTasks() {
+      const ul = document.getElementById('taskList');
+      ul.innerHTML = '';
+      tasks.forEach(t => {
+        const li = document.createElement('li');
+        if (t.done) li.className = 'done';
+        li.innerHTML = '<label><input type="checkbox" ' + (t.done ? 'checked' : '') + ' /><span></span></label><button class="del" title="Remove">×</button>';
+        li.querySelector('span').textContent = t.text;
+        li.querySelector('input').addEventListener('change', () => { t.done = !t.done; renderTasks(); });
+        li.querySelector('.del').addEventListener('click', () => {
+          const i = tasks.findIndex(x => x.id === t.id);
+          if (i >= 0) tasks.splice(i, 1);
+          renderTasks();
+        });
+        ul.appendChild(li);
+      });
+    }
+    document.getElementById('taskForm').addEventListener('submit', e => {
+      e.preventDefault();
+      const inp = document.getElementById('taskInput');
+      if (!inp.value.trim()) return;
+      tasks.unshift({ id: Date.now(), text: inp.value.trim(), done: false });
+      inp.value = '';
+      renderTasks();
+    });
+    renderTimer();
+    renderTasks();
+  </script>
+</body>
+</html>`;
+  return {
+    title: 'Pomodoro Focus Timer',
+    summary: 'Built a Pomodoro focus timer with 25/5/15 minute modes, session counter, and an interactive task checklist.',
+    html,
+    engineUsed: 'local',
+  };
+}
+
+function buildSnakeGameApp(): BuildGenerationResult {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Arcade Snake Game</title>
+  <style>
+    :root { --accent: #1D4ED8; --accent-hover: #1E40AF; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0B1120; color: #F8FAFC; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .app { width: 100%; max-width: 440px; background: #111827; border: 1px solid #1F2937; border-radius: 14px; padding: 20px; text-align: center; }
+    .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+    h1 { margin: 0; font-size: 18px; }
+    .stats { font-family: ui-monospace, monospace; font-size: 13px; color: #94A3B8; }
+    .stats strong { color: #38BDF8; }
+    canvas { width: 100%; max-width: 380px; aspect-ratio: 1; background: #020617; border: 1px solid #1E293B; border-radius: 10px; display: block; margin: 0 auto 14px; }
+    .controls { display: flex; gap: 8px; justify-content: center; margin-bottom: 12px; }
+    button.primary { background: var(--accent); color: #fff; border: 0; padding: 9px 18px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button.primary:hover { background: var(--accent-hover); }
+    .dpad { display: grid; grid-template-columns: repeat(3, 44px); gap: 6px; justify-content: center; margin-top: 8px; }
+    .dpad button { height: 38px; border: 1px solid #334155; background: #1E293B; color: #E2E8F0; border-radius: 8px; font-weight: 700; cursor: pointer; }
+    .status { font-size: 12px; color: #94A3B8; min-height: 18px; margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="top">
+      <h1>Arcade Snake</h1>
+      <div class="stats">Score: <strong id="score">0</strong> · Best: <strong id="best">0</strong></div>
+    </div>
+    <canvas id="board" width="380" height="380"></canvas>
+    <div class="status" id="status">Use Arrow keys or WASD to play.</div>
+    <div class="controls">
+      <button class="primary" id="startBtn">Restart Game</button>
+    </div>
+    <div class="dpad">
+      <div></div><button data-dir="up">↑</button><div></div>
+      <button data-dir="left">←</button><button data-dir="down">↓</button><button data-dir="right">→</button>
+    </div>
+  </div>
+  <script>
+    const canvas = document.getElementById('board');
+    const ctx = canvas.getContext('2d');
+    const grid = 19, size = canvas.width / grid;
+    let snake, dir, nextDir, food, score, best = 0, alive, loop;
+    const scoreEl = document.getElementById('score');
+    const bestEl = document.getElementById('best');
+    const statusEl = document.getElementById('status');
+
+    function placeFood() {
+      let pt;
+      do {
+        pt = { x: Math.floor(Math.random() * grid), y: Math.floor(Math.random() * grid) };
+      } while (snake.some(s => s.x === pt.x && s.y === pt.y));
+      return pt;
+    }
+
+    function init() {
+      snake = [{ x: 9, y: 9 }, { x: 8, y: 9 }, { x: 7, y: 9 }];
+      dir = { x: 1, y: 0 };
+      nextDir = { x: 1, y: 0 };
+      score = 0;
+      alive = true;
+      food = placeFood();
+      scoreEl.textContent = '0';
+      statusEl.textContent = 'Running — collect glowing apples!';
+      if (loop) clearInterval(loop);
+      loop = setInterval(tick, 115);
+      draw();
+    }
+
+    function setDir(x, y) {
+      if (dir.x === -x && dir.y === -y) return;
+      nextDir = { x, y };
+    }
+
+    function tick() {
+      if (!alive) return;
+      dir = nextDir;
+      const head = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
+      if (head.x < 0 || head.y < 0 || head.x >= grid || head.y >= grid || snake.some(s => s.x === head.x && s.y === head.y)) {
+        alive = false;
+        statusEl.textContent = 'Game over! Click Restart Game or press Space.';
+        clearInterval(loop);
+        draw();
+        return;
+      }
+      snake.unshift(head);
+      if (head.x === food.x && head.y === food.y) {
+        score += 10;
+        if (score > best) best = score;
+        scoreEl.textContent = String(score);
+        bestEl.textContent = String(best);
+        food = placeFood();
+      } else {
+        snake.pop();
+      }
+      draw();
+    }
+
+    function draw() {
+      ctx.fillStyle = '#020617';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.strokeStyle = 'rgba(148,163,184,0.06)';
+      for (let i = 0; i <= grid; i++) {
+        ctx.beginPath(); ctx.moveTo(i * size, 0); ctx.lineTo(i * size, canvas.height); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, i * size); ctx.lineTo(canvas.width, i * size); ctx.stroke();
+      }
+      ctx.fillStyle = '#F43F5E';
+      ctx.beginPath();
+      ctx.arc(food.x * size + size / 2, food.y * size + size / 2, size * 0.38, 0, Math.PI * 2);
+      ctx.fill();
+      snake.forEach((seg, idx) => {
+        ctx.fillStyle = idx === 0 ? '#38BDF8' : '#0EA5E9';
+        ctx.fillRect(seg.x * size + 1.5, seg.y * size + 1.5, size - 3, size - 3);
+      });
+    }
+
+    window.addEventListener('keydown', e => {
+      if (e.key === 'ArrowUp' || e.key === 'w') { e.preventDefault(); setDir(0, -1); }
+      else if (e.key === 'ArrowDown' || e.key === 's') { e.preventDefault(); setDir(0, 1); }
+      else if (e.key === 'ArrowLeft' || e.key === 'a') { e.preventDefault(); setDir(-1, 0); }
+      else if (e.key === 'ArrowRight' || e.key === 'd') { e.preventDefault(); setDir(1, 0); }
+      else if (e.key === ' ' && !alive) { e.preventDefault(); init(); }
+    });
+    document.querySelectorAll('.dpad button').forEach(b => {
+      b.addEventListener('click', () => {
+        const d = b.dataset.dir;
+        if (d === 'up') setDir(0, -1);
+        if (d === 'down') setDir(0, 1);
+        if (d === 'left') setDir(-1, 0);
+        if (d === 'right') setDir(1, 0);
+      });
+    });
+    document.getElementById('startBtn').addEventListener('click', init);
+    init();
+  </script>
+</body>
+</html>`;
+  return {
+    title: 'Arcade Snake Game',
+    summary: 'Built a playable Arcade Snake game with keyboard + on-screen controls, live score tracking, and instant restart.',
+    html,
+    engineUsed: 'local',
+  };
+}
+
+function buildCalculatorApp(): BuildGenerationResult {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Scientific Calculator</title>
+  <style>
+    :root { --accent: #1D4ED8; --accent-hover: #1E40AF; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #FAFAFB; color: #0F172A; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .app { width: 100%; max-width: 360px; background: #fff; border: 1px solid #E4E7EC; border-radius: 14px; padding: 18px; }
+    .screen { background: #F8FAFC; border: 1px solid #E4E7EC; border-radius: 10px; padding: 14px; text-align: right; margin-bottom: 14px; }
+    .expr { font-size: 12px; color: #64748B; min-height: 18px; font-family: ui-monospace, monospace; word-break: break-all; }
+    .val { font-size: 32px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 4px; word-break: break-all; }
+    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    button { height: 48px; border: 1px solid #E4E7EC; background: #fff; color: #0F172A; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
+    button:hover { background: #F4F5F7; }
+    button.op { background: #EFF6FF; color: #1D4ED8; border-color: #BFDBFE; }
+    button.primary { background: var(--accent); color: #fff; border-color: var(--accent); grid-column: span 2; }
+    button.primary:hover { background: var(--accent-hover); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="screen">
+      <div class="expr" id="expr"></div>
+      <div class="val" id="val">0</div>
+    </div>
+    <div class="grid" id="keys"></div>
+  </div>
+  <script>
+    const keys = [
+      ['C','op'],['⌫','op'],['√','op'],['/','op'],
+      ['7',''],['8',''],['9',''],['*','op'],
+      ['4',''],['5',''],['6',''],['-','op'],
+      ['1',''],['2',''],['3',''],['+','op'],
+      ['0',''],['.',''],['=','primary']
+    ];
+    let current = '0', expr = '';
+    const exprEl = document.getElementById('expr');
+    const valEl = document.getElementById('val');
+    function update() { exprEl.textContent = expr; valEl.textContent = current; }
+    function safeCompute(str) {
+      if (!/^[0-9.+\\-*/()\\s]+$/.test(str)) return 'Error';
+      try {
+        const res = Function('"use strict"; return (' + str + ')')();
+        return Number.isFinite(res) ? String(Number(res.toFixed(8))) : 'Error';
+      } catch { return 'Error'; }
+    }
+    function press(k) {
+      if (k === 'C') { current = '0'; expr = ''; update(); return; }
+      if (k === '⌫') { current = current.length > 1 ? current.slice(0, -1) : '0'; update(); return; }
+      if (k === '√') {
+        const n = Number(current);
+        current = n >= 0 ? String(Number(Math.sqrt(n).toFixed(8))) : 'Error';
+        update(); return;
+      }
+      if (k === '=') {
+        const full = expr + current;
+        current = safeCompute(full);
+        expr = '';
+        update(); return;
+      }
+      if ('+-*/'.includes(k)) {
+        expr = expr + current + ' ' + k + ' ';
+        current = '0';
+        update(); return;
+      }
+      if (current === '0' && k !== '.') current = k;
+      else if (k === '.' && current.includes('.')) return;
+      else current += k;
+      update();
+    }
+    const grid = document.getElementById('keys');
+    keys.forEach(([label, cls]) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      if (cls) b.className = cls;
+      b.addEventListener('click', () => press(label));
+      grid.appendChild(b);
+    });
+    update();
+  </script>
+</body>
+</html>`;
+  return {
+    title: 'Scientific Calculator',
+    summary: 'Built a responsive calculator with chained operations, square root, backspace, and live expression display.',
+    html,
+    engineUsed: 'local',
+  };
+}
+
+function buildHabitTrackerApp(prompt: string): BuildGenerationResult {
+  const title = extractTitleFromHtml('', prompt) || 'Personal Habit Tracker';
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    :root { --accent: #1D4ED8; --accent-hover: #1E40AF; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #FAFAFB; color: #0F172A; padding: 28px 20px; }
+    .app { max-width: 680px; margin: 0 auto; background: #fff; border: 1px solid #E4E7EC; border-radius: 12px; padding: 24px; }
+    h1 { margin: 0 0 4px; font-size: 20px; }
+    .sub { margin: 0 0 20px; font-size: 13px; color: #64748B; }
+    .add-row { display: flex; gap: 8px; margin-bottom: 18px; }
+    .add-row input { flex: 1; padding: 10px 12px; border: 1px solid #E4E7EC; border-radius: 8px; font-size: 14px; }
+    button.primary { background: var(--accent); color: #fff; border: 0; padding: 10px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.primary:hover { background: var(--accent-hover); }
+    .bar-wrap { margin-bottom: 18px; }
+    .bar-meta { display: flex; justify-content: space-between; font-size: 12px; color: #475569; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+    .bar { height: 8px; background: #E2E8F0; border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--accent); transition: width .2s ease; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 6px; border-bottom: 1px solid #E4E7EC; text-align: center; }
+    th:first-child, td:first-child { text-align: left; font-weight: 500; }
+    .cell-btn { width: 28px; height: 28px; border-radius: 6px; border: 1px solid #CBD5E1; background: #fff; cursor: pointer; font-weight: 700; color: #fff; }
+    .cell-btn.on { background: var(--accent); border-color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <h1>${escapeHtml(title)}</h1>
+    <p class="sub">Check off daily habits across the week and track your completion rate.</p>
+    <form class="add-row" id="form">
+      <input id="inp" placeholder="Add a new daily habit..." required />
+      <button class="primary" type="submit">Add Habit</button>
+    </form>
+    <div class="bar-wrap">
+      <div class="bar-meta"><span>Weekly Completion</span><strong id="pct">0%</strong></div>
+      <div class="bar"><div class="bar-fill" id="fill" style="width:0%"></div></div>
+    </div>
+    <table>
+      <thead><tr><th>Habit</th><th>M</th><th>T</th><th>W</th><th>T</th><th>F</th><th>S</th><th>S</th></tr></thead>
+      <tbody id="body"></tbody>
+    </table>
+  </div>
+  <script>
+    const habits = [
+      { name: 'Morning 20m walk', days: [true, true, false, true, false, false, false] },
+      { name: 'Read 15 pages', days: [true, true, true, false, false, false, false] },
+      { name: 'Drink 2L water', days: [true, false, true, true, false, false, false] }
+    ];
+    function render() {
+      const tbody = document.getElementById('body');
+      tbody.innerHTML = '';
+      let done = 0, total = habits.length * 7;
+      habits.forEach((h) => {
+        const tr = document.createElement('tr');
+        const nameTd = document.createElement('td');
+        nameTd.textContent = h.name;
+        tr.appendChild(nameTd);
+        h.days.forEach((checked, dIdx) => {
+          if (checked) done++;
+          const td = document.createElement('td');
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'cell-btn' + (checked ? ' on' : '');
+          btn.textContent = checked ? '✓' : '';
+          btn.addEventListener('click', () => { h.days[dIdx] = !h.days[dIdx]; render(); });
+          td.appendChild(btn);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+      const pct = total ? Math.round((done / total) * 100) : 0;
+      document.getElementById('pct').textContent = pct + '% (' + done + '/' + total + ')';
+      document.getElementById('fill').style.width = pct + '%';
+    }
+    document.getElementById('form').addEventListener('submit', e => {
+      e.preventDefault();
+      const inp = document.getElementById('inp');
+      if (!inp.value.trim()) return;
+      habits.push({ name: inp.value.trim(), days: [false,false,false,false,false,false,false] });
+      inp.value = '';
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>`;
+  return {
+    title,
+    summary: `Built "${title}" with a 7-day interactive grid, custom habit creation, and real-time weekly completion bar.`,
+    html,
+    engineUsed: 'local',
+  };
+}
+
+function buildGenericInteractiveApp(prompt: string): BuildGenerationResult {
+  const title = extractTitleFromHtml('', prompt) || 'Interactive Workspace';
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    :root { --accent: #1D4ED8; --accent-hover: #1E40AF; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #FAFAFB; color: #0F172A; padding: 28px 20px; }
+    .app { max-width: 720px; margin: 0 auto; background: #fff; border: 1px solid #E4E7EC; border-radius: 12px; padding: 24px; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .sub { margin: 0 0 20px; font-size: 13px; color: #64748B; line-height: 1.5; }
+    .row { display: flex; gap: 8px; margin-bottom: 16px; }
+    input, select { padding: 10px 12px; border: 1px solid #E4E7EC; border-radius: 8px; font-size: 14px; }
+    input { flex: 1; }
+    button.primary { background: var(--accent); color: #fff; border: 0; padding: 10px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.primary:hover { background: var(--accent-hover); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+    .card { border: 1px solid #E4E7EC; border-radius: 10px; padding: 14px; background: #FAFAFB; display: flex; flex-direction: column; justify-content: space-between; gap: 10px; }
+    .card h3 { margin: 0; font-size: 14px; }
+    .card-foot { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #64748B; }
+    .del { border: 0; background: transparent; color: #64748B; cursor: pointer; font-size: 12px; }
+    .del:hover { color: #DC2626; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <h1>${escapeHtml(title)}</h1>
+    <p class="sub">Built from your prompt: “${escapeHtml(prompt)}”. Add, filter, and manage items live below.</p>
+    <form class="row" id="form">
+      <input id="itemInput" placeholder="Add an entry..." required />
+      <select id="statusSelect">
+        <option value="Active">Active</option>
+        <option value="Priority">Priority</option>
+        <option value="Done">Done</option>
+      </select>
+      <button class="primary" type="submit">Add</button>
+    </form>
+    <div class="grid" id="list"></div>
+  </div>
+  <script>
+    const items = [
+      { id: 1, title: 'Core milestone', status: 'Priority' },
+      { id: 2, title: 'Interactive workspace layout', status: 'Active' },
+      { id: 3, title: 'Live preview verified', status: 'Done' }
+    ];
+    function render() {
+      const box = document.getElementById('list');
+      box.innerHTML = '';
+      items.forEach(item => {
+        const el = document.createElement('div');
+        el.className = 'card';
+        el.innerHTML = '<h3></h3><div class="card-foot"><span></span><button class="del">Remove</button></div>';
+        el.querySelector('h3').textContent = item.title;
+        el.querySelector('span').textContent = item.status;
+        el.querySelector('.del').addEventListener('click', () => {
+          const i = items.findIndex(x => x.id === item.id);
+          if (i >= 0) items.splice(i, 1);
+          render();
+        });
+        box.appendChild(el);
+      });
+    }
+    document.getElementById('form').addEventListener('submit', e => {
+      e.preventDefault();
+      const inp = document.getElementById('itemInput');
+      const sel = document.getElementById('statusSelect');
+      if (!inp.value.trim()) return;
+      items.unshift({ id: Date.now(), title: inp.value.trim(), status: sel.value });
+      inp.value = '';
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>`;
+  return {
+    title,
+    summary: `Built "${title}" on Axiom Local Engine. Switch to Free Cloud anytime for custom AI-generated layouts, or ask to customize colors and themes.`,
+    html,
+    engineUsed: 'local',
+  };
+}
+
+/**
+ * Generates or iterates on a working interactive HTML5 web app locally with zero external API calls.
+ */
+export function buildLocalInteractiveApp(
+  prompt: string,
+  currentCode?: string
+): BuildGenerationResult {
+  if (currentCode && currentCode.trim().length > 40) {
+    const edited = tryApplyLocalIterativeEdit(prompt, currentCode);
+    if (edited) return edited;
+  }
+
+  const lower = prompt.toLowerCase();
+  if (/\b(pomodoro|timer|stopwatch|countdown|focus)\b/.test(lower)) {
+    return buildPomodoroApp();
+  }
+  if (/\b(snake|arcade|game)\b/.test(lower)) {
+    return buildSnakeGameApp();
+  }
+  if (/\b(calc|calculator|math)\b/.test(lower)) {
+    return buildCalculatorApp();
+  }
+  if (/\b(habit|todo|task|tracker|checklist|planner)\b/.test(lower)) {
+    return buildHabitTrackerApp(prompt);
+  }
+  return buildGenericInteractiveApp(prompt);
+}
