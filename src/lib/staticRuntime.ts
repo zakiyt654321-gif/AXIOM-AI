@@ -29,7 +29,14 @@ import {
   renderBlueprintToSvg,
 } from '../shared/mediaEngine';
 import { generateLocalChatReply } from '../server/localChat';
-import { buildLocalInteractiveApp } from '../server/appBuilder';
+import {
+  BUILDER_SYSTEM_INSTRUCTION,
+  buildLocalInteractiveApp,
+  extractBuildSummary,
+  extractRunnableHtml,
+  extractTitleFromHtml,
+} from '../server/appBuilder';
+import { callFreeCloudText, parseStopSequences } from '../shared/freeCloudText';
 import {
   FLAGSHIP_TIERS,
   formatClaudeResponse,
@@ -305,21 +312,151 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+function isBrowserFullBodyAction(text: string): boolean {
+  return (
+    /\b(walking|walk|walks|strolling|stroll|striding|stride|running|run|runs|jogging|jog|sprinting|hiking|marching|dancing|jumping|leaping|climbing|cycling|biking|riding|swimming|flying|skating|wandering|stepping|crossing|full[\s-]?body|head[\s-]?to[\s-]?toe)\b/i.test(
+      text
+    ) && !/\b(portrait|headshot|close[\s-]?up|selfie|face|bust)\b/i.test(text)
+  );
+}
+
+async function generateBrowserAiHordeImage(
+  originalFetch: typeof window.fetch,
+  promptText: string,
+  aspectRatio: MediaAspectRatio,
+  seed: number,
+  options?: { fullBodyAction?: boolean; style?: string; rawPrompt?: string }
+): Promise<{ dataUrl: string; provider: string } | null> {
+  const dims =
+    aspectRatio === '16:9'
+      ? { width: 576, height: 320 }
+      : aspectRatio === '4:3'
+      ? { width: 512, height: 384 }
+      : aspectRatio === '9:16'
+      ? { width: 320, height: 576 }
+      : { width: 512, height: 512 };
+  const isFantasy =
+    /\b(armor|armour|knight|samurai|sword|castle|dragon|wizard|witch|medieval|fantasy|magic|angel|goddess|god|demon|elf|warrior|sci-?fi|cyberpunk|space|astronaut|pirate|ninja)\b/i.test(
+      options?.rawPrompt || promptText
+    );
+  const negativePrompt =
+    options?.fullBodyAction && !isFantasy
+      ? 'nsfw, nude, close-up portrait, headshot, bust shot, cropped legs, cut off feet, medieval armor, fantasy costume, blurry, low quality, deformed, watermark'
+      : 'nsfw, nude, blurry, low quality, deformed, mutated, bad anatomy, extra limbs, watermark';
+  const preferredModels =
+    options?.style === 'pixel' || options?.style === 'watercolor'
+      ? ['RevAnimated', 'Anything v5', 'Dreamshaper', 'Deliberate']
+      : isFantasy
+      ? ['Dreamshaper', 'RevAnimated', 'Deliberate', 'AbsoluteReality']
+      : ['AbsoluteReality', 'EpicRealism', 'CyberRealistic', 'Deliberate'];
+
+  const runOnce = async (models?: string[]) => {
+    try {
+      const payload: Record<string, unknown> = {
+        prompt: `${promptText} ### ${negativePrompt}`,
+        params: {
+          width: dims.width,
+          height: dims.height,
+          steps: 16,
+          cfg_scale: 7,
+          sampler_name: 'k_euler_a',
+          seed: String(seed),
+          n: 1,
+        },
+        nsfw: false,
+        censor_nsfw: true,
+        r2: true,
+      };
+      if (models && models.length > 0) payload.models = models;
+      const submitRes = await originalFetch('https://aihorde.net/api/v2/generate/async', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: '0000000000',
+          'Client-Agent': 'AxiomAI:1.0:browser',
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!submitRes.ok) return null;
+      const submitJson = (await submitRes.json()) as { id?: string };
+      if (!submitJson.id) return null;
+
+      for (let attempt = 0; attempt < 26; attempt += 1) {
+        await new Promise((r) => window.setTimeout(r, 2_000));
+        const checkRes = await originalFetch(
+          `https://aihorde.net/api/v2/generate/check/${encodeURIComponent(submitJson.id)}`,
+          { headers: { 'Client-Agent': 'AxiomAI:1.0:browser' } }
+        );
+        if (!checkRes.ok) continue;
+        const checkJson = (await checkRes.json()) as { done?: boolean; faulted?: boolean; is_possible?: boolean };
+        if (checkJson.faulted || checkJson.is_possible === false) return null;
+        if (checkJson.done) {
+          const statusRes = await originalFetch(
+            `https://aihorde.net/api/v2/generate/status/${encodeURIComponent(submitJson.id)}`,
+            { headers: { 'Client-Agent': 'AxiomAI:1.0:browser' } }
+          );
+          if (!statusRes.ok) return null;
+          const statusJson = (await statusRes.json()) as {
+            generations?: Array<{ img?: string; model?: string; censored?: boolean }>;
+          };
+          const gen = statusJson.generations?.[0];
+          if (!gen?.img || gen.censored) return null;
+          if (gen.img.startsWith('http://') || gen.img.startsWith('https://')) {
+            const imgRes = await originalFetch(gen.img);
+            if (!imgRes.ok) return null;
+            const blob = await imgRes.blob();
+            if (blob.size < 2_500) return null;
+            return { dataUrl: await blobToDataUrl(blob), provider: `aihorde-${gen.model || 'sd'}` };
+          }
+          return { dataUrl: `data:image/webp;base64,${gen.img}`, provider: `aihorde-${gen.model || 'sd'}` };
+        }
+      }
+    } catch {
+      // Ignore CORS/network failures gracefully
+    }
+    return null;
+  };
+
+  return (await runOnce(preferredModels)) ?? (await runOnce());
+}
+
 async function generateBrowserNeuralImage(
   originalFetch: typeof window.fetch,
   blueprint: SceneBlueprint,
-  variationHint?: string
+  variationHint?: string,
+  preferProvider: 'auto' | 'pollinations' | 'aihorde' = 'auto'
 ): Promise<SceneBlueprint> {
   const subject = stripImageCommand(blueprint.prompt);
   const { width, height } = getPollinationsSize(blueprint.aspectRatio);
+  const fullBodyAction = isBrowserFullBodyAction(subject);
+  const variationRequestsWide = Boolean(variationHint && /\bfull[\s-]?body|wide|side-profile|low-angle\b/i.test(variationHint));
   const parts = [subject];
-  if (/\b(human|person|woman|man|girl|boy|portrait|character|hero|form|figure)\b/i.test(subject)) {
+  if (fullBodyAction || variationRequestsWide) {
+    parts.push('full-body wide shot showing entire figure from head to shoes on the ground, natural candid motion, fully clothed, realistic background depth');
+  } else if (/\b(human|person|woman|man|girl|boy|portrait|character|hero|form|figure)\b/i.test(subject)) {
     parts.push('well-framed head-and-shoulders portrait with full face clearly visible, fully clothed, tasteful attire');
   }
   parts.push(`${blueprint.style} style, SFW, high detail, clean composition`);
   if (variationHint?.trim()) parts.push(variationHint.trim());
+  const fullPrompt = parts.join(', ').slice(0, 650);
 
-  const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(parts.join(', ').slice(0, 600))}?width=${width}&height=${height}&seed=${blueprint.seed}&nologo=true&safe=true&enhance=false`;
+  if (preferProvider === 'aihorde') {
+    const horde = await generateBrowserAiHordeImage(originalFetch, fullPrompt, blueprint.aspectRatio, blueprint.seed, {
+      fullBodyAction: fullBodyAction || variationRequestsWide,
+      style: blueprint.style,
+      rawPrompt: blueprint.prompt,
+    });
+    if (horde) {
+      return {
+        ...blueprint,
+        customSvg: undefined,
+        rasterImageDataUrl: horde.dataUrl,
+        neuralProvider: horde.provider,
+      };
+    }
+  }
+
+  const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(fullPrompt)}?width=${width}&height=${height}&seed=${blueprint.seed}&nologo=true&safe=true&enhance=false`;
 
   try {
     const controller = new AbortController();
@@ -339,7 +476,19 @@ async function generateBrowserNeuralImage(
       }
     }
   } catch {
-    // Fall back silently to Axiom procedural canvas renderer
+    // Fall back to AI Horde
+  }
+
+  if (preferProvider !== 'aihorde') {
+    const horde = await generateBrowserAiHordeImage(originalFetch, fullPrompt, blueprint.aspectRatio, blueprint.seed);
+    if (horde) {
+      return {
+        ...blueprint,
+        customSvg: undefined,
+        rasterImageDataUrl: horde.dataUrl,
+        neuralProvider: horde.provider,
+      };
+    }
   }
   return blueprint;
 }
@@ -500,6 +649,10 @@ async function handleStaticRequest(
     const seed = typeof body.seed === 'number' && Number.isFinite(body.seed) ? Math.abs(Math.round(body.seed)) : Math.floor(Math.random() * 999_999);
     const engine: EngineMode = body.engine === 'local' ? 'local' : 'cloud';
     const variationHint = typeof body.variationHint === 'string' ? body.variationHint : undefined;
+    const preferProvider: 'auto' | 'pollinations' | 'aihorde' =
+      body.preferProvider === 'aihorde' || body.preferProvider === 'pollinations'
+        ? body.preferProvider
+        : 'auto';
 
     let blueprint = parsePromptToSceneBlueprint({
       prompt,
@@ -512,7 +665,7 @@ async function handleStaticRequest(
     });
 
     if (engine === 'cloud') {
-      blueprint = await generateBrowserNeuralImage(originalFetch, blueprint, variationHint);
+      blueprint = await generateBrowserNeuralImage(originalFetch, blueprint, variationHint, preferProvider);
     }
 
     const svg = renderBlueprintToSvg(blueprint);
@@ -757,6 +910,47 @@ async function handleStaticRequest(
     const prompt = String(body.prompt || '').trim();
     if (!prompt) return jsonRes({ error: 'Prompt is required.' }, 400);
     const currentCode = typeof body.currentCode === 'string' ? body.currentCode : undefined;
+    const requestedEngine = body.engineMode === 'cloud' ? 'cloud' : 'local';
+
+    if (requestedEngine === 'cloud') {
+      try {
+        const userTurn = currentCode?.trim()
+          ? `Here is the current working HTML app code:\n\`\`\`html\n${currentCode.slice(0, 40_000)}\n\`\`\`\n\nUser request to modify or expand the app: ${prompt}\nReturn a brief 1-2 sentence summary followed by the complete updated \`\`\`html ... \`\`\` file.`
+          : `Build this interactive web app: ${prompt}\nReturn a brief 1-2 sentence summary followed by a complete, runnable, self-contained \`\`\`html ... \`\`\` file.`;
+        const cloud = await callFreeCloudText({
+          messages: [
+            { role: 'system', content: BUILDER_SYSTEM_INSTRUCTION },
+            { role: 'user', content: userTurn },
+          ],
+          temperature: 0.45,
+          maxTokens: 4096,
+          timeoutMs: 45_000,
+        });
+        const html = extractRunnableHtml(cloud.text);
+        if (html) {
+          const title = extractTitleFromHtml(html, prompt);
+          const summary = extractBuildSummary(cloud.text, title);
+          const latencyMs = Date.now() - started;
+          addLog(store, {
+            source: 'playground',
+            protocol: 'chat',
+            endpoint: '/api/build/generate',
+            modelSlug: 'axiom-build-cloud',
+            apiKeyName: null,
+            statusCode: 200,
+            latencyMs,
+            inputTokens: cloud.usage.promptTokens,
+            outputTokens: cloud.usage.completionTokens,
+            promptPreview: prompt.slice(0, 120),
+            retrievedChunks: [],
+          });
+          return jsonRes({ title, summary, html, engineUsed: 'cloud', latencyMs });
+        }
+      } catch {
+        // Fall back seamlessly to local builder
+      }
+    }
+
     const built = buildLocalInteractiveApp(prompt, currentCode);
     const latencyMs = Date.now() - started;
     addLog(store, {
@@ -777,14 +971,89 @@ async function handleStaticRequest(
 
   // --- Playground (/api/playground/run) ---
   if (p === '/api/playground/run' && method === 'POST') {
-    const turns = Array.isArray(body.turns) ? (body.turns as Array<{ content?: string }>) : [];
-    const lastPrompt = String(turns[turns.length - 1]?.content || '').trim();
+    const rawTurns = Array.isArray(body.turns) ? (body.turns as Array<{ role?: string; content?: string }>) : [];
+    const cleanTurns = rawTurns
+      .filter((t) => typeof t.content === 'string' && t.content.trim().length > 0)
+      .map((t) => ({
+        role: (t.role === 'model' || t.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: String(t.content),
+      }));
+    const lastPrompt = cleanTurns[cleanTurns.length - 1]?.content.trim() ?? '';
     if (!lastPrompt) return jsonRes({ error: 'Add at least one prompt message.' }, 400);
+
+    const systemInstruction = String(body.systemInstruction || '');
+    const responseFormat = body.responseFormat === 'json' ? 'json' : 'text';
+    const temperature = typeof body.temperature === 'number' ? body.temperature : 0.7;
+    const topP = typeof body.topP === 'number' ? body.topP : undefined;
+    const maxOutputTokens = typeof body.maxOutputTokens === 'number' ? body.maxOutputTokens : 2048;
+    const thinkingLevel =
+      body.thinkingLevel === 'MINIMAL' || body.thinkingLevel === 'LOW' || body.thinkingLevel === 'MEDIUM' || body.thinkingLevel === 'HIGH'
+        ? body.thinkingLevel
+        : 'LOW';
+    const stopSequences = Array.isArray(body.stopSequences)
+      ? body.stopSequences.map(String).filter(Boolean)
+      : typeof body.stopSequences === 'string'
+      ? parseStopSequences(body.stopSequences)
+      : [];
+
+    if (body.engineMode === 'cloud') {
+      try {
+        const cloud = await callFreeCloudText({
+          messages: [
+            ...(systemInstruction.trim() ? [{ role: 'system' as const, content: systemInstruction.trim() }] : []),
+            ...cleanTurns,
+          ],
+          temperature,
+          topP,
+          maxTokens: maxOutputTokens,
+          stopSequences,
+          responseFormat,
+          timeoutMs: 28_000,
+        });
+        const latencyMs = Date.now() - started;
+        addLog(store, {
+          source: 'playground',
+          protocol: 'chat',
+          endpoint: '/api/playground/run',
+          modelSlug: cloud.modelUsed,
+          apiKeyName: null,
+          statusCode: 200,
+          latencyMs,
+          inputTokens: cloud.usage.promptTokens,
+          outputTokens: cloud.usage.completionTokens,
+          promptPreview: lastPrompt.slice(0, 120),
+          retrievedChunks: [],
+        });
+        const events: Array<{ event: string; data: unknown }> = [];
+        if (body.includeThoughts) {
+          events.push({ event: 'thought', data: { text: `Executed on ${cloud.modelUsed} (keyless Free Cloud · temp=${temperature.toFixed(2)}).` } });
+        }
+        events.push({ event: 'delta', data: { text: cloud.text } });
+        events.push({
+          event: 'done',
+          data: {
+            latencyMs,
+            executedEngine: cloud.modelUsed,
+            citations: [],
+            usage: cloud.usage,
+          },
+        });
+        return sseRes(events);
+      } catch {
+        // Fall back smoothly to local engine
+      }
+    }
+
     const localReply = generateLocalChatReply({
       prompt: lastPrompt,
-      systemInstruction: String(body.systemInstruction || ''),
-      responseFormat: body.responseFormat === 'json' ? 'json' : 'text',
-      historyCount: Math.max(0, turns.length - 1),
+      systemInstruction,
+      responseFormat,
+      historyCount: Math.max(0, cleanTurns.length - 1),
+      history: cleanTurns.slice(0, -1),
+      thinkingLevel,
+      temperature,
+      maxOutputTokens,
+      stopSequences,
     });
     const latencyMs = Date.now() - started;
     addLog(store, {
@@ -811,6 +1080,7 @@ async function handleStaticRequest(
         latencyMs,
         executedEngine: 'axiom-local',
         citations: [],
+        fallbackNotice: body.engineMode === 'cloud' ? 'Free Cloud was busy — answered instantaneously locally.' : null,
         usage: {
           promptTokens: localReply.inputTokens,
           completionTokens: localReply.outputTokens,

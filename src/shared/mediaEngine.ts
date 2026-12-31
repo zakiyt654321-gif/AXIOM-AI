@@ -331,6 +331,23 @@ function inferElements(lower: string, timeOfDay: SceneBlueprint['timeOfDay']): S
   if (/\b(rainbows?)\b/.test(lower)) add('rainbow');
   if (/\b(swords?|blade|katana|knight|samurai|shield|armor|warrior)\b/.test(lower)) add('sword');
   if (/\b(books?|library|notebook|journal|laptop|desk|study|office)\b/.test(lower)) add('book');
+  if (
+    /\b(man|men|woman|women|person|people|human|boy|girl|walker|walking|walk|runner|running|run|jogger|jogging|stroll|strolling|stride|striding|pedestrian|gentleman|lady|hiker|hiking|child|kid)\b/.test(
+      lower
+    ) &&
+    !elements.includes('astronaut')
+  ) {
+    add('person');
+    if (/\b(street|sidewalk|city|downtown|road|avenue|alley|crosswalk|urban)\b/.test(lower)) {
+      add('city');
+    } else if (/\b(park|forest|woods|garden|trail|path|nature|trees?)\b/.test(lower)) {
+      add('forest');
+    } else if (/\b(beach|shore|coast|sand|ocean|sea)\b/.test(lower)) {
+      add('ocean');
+    } else if (elements.every((e) => e === 'sun' || e === 'moon' || e === 'person')) {
+      add('city');
+    }
+  }
 
   // Ensure every prompt has meaningful visual composition without defaulting everything to mountains+ocean
   if (elements.length === 0 || (elements.length === 1 && (elements[0] === 'sun' || elements[0] === 'moon'))) {

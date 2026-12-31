@@ -74,3 +74,32 @@ test('generateLocalChatReply answers math, RAG chunks, and general prompts with 
   assert.ok(ragReply.text.includes('15-minute'));
   assert.ok(ragReply.text.includes('Axiom API & SLA Handbook'));
 });
+
+test('generateLocalChatReply supports JSON key extraction, unit conversions, compound interest, follow-ups, and stop sequences', () => {
+  const jsonReply = generateLocalChatReply({
+    prompt: 'Extract as JSON: "AeroDesk Mini Standing Desk ($349) — bamboo top, quiet motors"',
+    systemInstruction: 'Respond strictly with valid JSON containing keys: name, priceUsd, category, highlights.',
+    responseFormat: 'json',
+  });
+  const parsed = JSON.parse(jsonReply.text) as Record<string, unknown>;
+  assert.equal(parsed.priceUsd, 349);
+  assert.equal(parsed.category, 'Office Furniture');
+  assert.ok(Array.isArray(parsed.highlights));
+
+  const conv = generateLocalChatReply({ prompt: 'Convert 100 km to miles' });
+  assert.match(conv.text, /62\.1371/);
+
+  const compound = generateLocalChatReply({
+    prompt: 'Explain how $200/month invested at 7% annual return grows over 10 years',
+  });
+  assert.match(compound.text, /\$24,000/);
+
+  const follow = generateLocalChatReply({
+    prompt: 'Make it shorter in bullets',
+    history: [{ role: 'assistant', content: 'Line one is long enough\nLine two is also long enough' }],
+    stopSequences: ['Line two'],
+  });
+  assert.ok(follow.text.includes('Line one'));
+  assert.ok(!follow.text.includes('Line two'));
+});
+

@@ -51,3 +51,34 @@ test('buildLocalInteractiveApp generates working apps and applies iterative them
   assert.match(edited.html, /#059669/);
   assert.match(edited.summary, /dark mode/i);
 });
+
+test('buildLocalInteractiveApp routes across expanded template gallery and applies rich edits', () => {
+  const kanban = buildLocalInteractiveApp('Build a Kanban task board');
+  assert.match(kanban.html, /In Progress/);
+
+  const budget = buildLocalInteractiveApp('Build a personal budget and expense tracker');
+  assert.match(budget.html, /Export CSV/);
+
+  const notes = buildLocalInteractiveApp('Create a markdown notes editor');
+  assert.match(notes.html, /Download \.md/);
+
+  const dev = buildLocalInteractiveApp('Build a password generator and JSON formatter toolkit');
+  assert.match(dev.html, /Base64 & UUID/);
+
+  const drum = buildLocalInteractiveApp('Make a beat maker drum pad');
+  assert.match(drum.html, /AudioContext/);
+
+  const ttt = buildLocalInteractiveApp('Build a tic-tac-toe game');
+  assert.match(ttt.html, /New Round/);
+
+  const refined = buildLocalInteractiveApp(
+    'Rename to Focus Pro, use monospace font, add animations, add export reset bar, and make it mobile friendly',
+    kanban.html
+  );
+  assert.equal(refined.title, 'Focus Pro');
+  assert.match(refined.html, /id="axiom-font-override"/);
+  assert.match(refined.html, /id="axiom-motion-override"/);
+  assert.match(refined.html, /id="axiom-utility-bar"/);
+  assert.match(refined.html, /id="axiom-responsive-override"/);
+});
+

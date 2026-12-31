@@ -563,10 +563,11 @@ export function formatGeminiError(err: unknown): { status: number; message: stri
  */
 export async function enhanceSceneBlueprintWithCloud(
   fallback: SceneBlueprint,
-  variationHint?: string
+  variationHint?: string,
+  preferProvider: 'auto' | 'pollinations' | 'aihorde' = 'auto'
 ): Promise<{ blueprint: SceneBlueprint; enhanced: boolean }> {
   // 1. Primary path: Real free neural diffusion (Pollinations.AI -> AI Horde failover, zero API key)
-  const neural = await generateFreeNeuralImageForBlueprint(fallback, variationHint);
+  const neural = await generateFreeNeuralImageForBlueprint(fallback, variationHint, preferProvider);
   if (neural.enhanced && neural.blueprint.rasterImageDataUrl) {
     return {
       blueprint: neural.blueprint,

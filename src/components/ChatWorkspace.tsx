@@ -34,6 +34,7 @@ import type {
   CustomModel,
   EngineMode,
   FlagshipModelTier,
+  VideoStoryboardFrame,
 } from '../types';
 import {
   deleteConversationApi,
@@ -46,6 +47,7 @@ import {
   updateConversationApi,
 } from '../lib/api';
 import { renderBlueprintToThumbnailDataUrlAsync } from '../lib/canvasMediaRenderer';
+import { buildVideoStoryboardFrames } from '../shared/videoStoryboard';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ArtifactCanvas } from './ArtifactCanvas';
 import { InlineMediaCard } from './InlineMediaCard';
@@ -395,6 +397,18 @@ export function ChatWorkspace({
       ? Math.max(1, Math.min(120, Number(durMatch[1])))
       : 5;
 
+    const isCloudVideo = params.kind === 'video' && engineMode === 'cloud';
+    const plannedShots = isCloudVideo
+      ? buildVideoStoryboardFrames({
+          prompt: params.promptText,
+          style: params.style ?? 'editorial',
+          aspectRatio: params.aspectRatio ?? '16:9',
+          seed: params.seed,
+          durationSec: requestedDuration,
+          frameCount: 3,
+        })
+      : [];
+
     try {
       const generated = await generateMediaBlueprintApi({
         kind: params.kind,
@@ -402,20 +416,85 @@ export function ChatWorkspace({
         style: params.style,
         aspectRatio: params.aspectRatio ?? '16:9',
         durationSec: requestedDuration,
-        seed: params.seed,
+        seed: isCloudVideo && plannedShots[0] ? plannedShots[0].seed : params.seed,
         engine: engineMode,
+        preferProvider: isCloudVideo ? 'aihorde' : 'auto',
+        variationHint: isCloudVideo && plannedShots[0] ? plannedShots[0].promptHint : undefined,
       });
 
-      const thumbDataUrl = await renderBlueprintToThumbnailDataUrlAsync(generated.blueprint);
+      let finalBlueprint = generated.blueprint;
+      let resolvedEngine = generated.engineUsed;
+      if (isCloudVideo && plannedShots.length > 0) {
+        setStreamingStatus(`Generating animated keyframes (1/${plannedShots.length})...`);
+        const framesByIdx: Array<VideoStoryboardFrame | null> = new Array(plannedShots.length).fill(null);
+        if (generated.blueprint.rasterImageDataUrl) {
+          framesByIdx[0] = {
+            ...plannedShots[0],
+            imageDataUrl: generated.blueprint.rasterImageDataUrl,
+            provider: generated.blueprint.neuralProvider,
+          };
+        }
+        let doneCount = 1;
+        await Promise.all(
+          plannedShots.slice(1).map(async (shot) => {
+            try {
+              const extra = await generateMediaBlueprintApi({
+                kind: 'video',
+                prompt: params.promptText,
+                style: generated.blueprint.style,
+                aspectRatio: generated.blueprint.aspectRatio,
+                quality: 'standard',
+                durationSec: requestedDuration,
+                seed: shot.seed,
+                engine: 'cloud',
+                variationHint: shot.promptHint,
+                preferProvider: 'aihorde',
+              });
+              if (extra.blueprint.rasterImageDataUrl) {
+                framesByIdx[shot.index] = {
+                  ...shot,
+                  imageDataUrl: extra.blueprint.rasterImageDataUrl,
+                  provider: extra.blueprint.neuralProvider,
+                };
+              }
+            } catch {
+              // Omit failed keyframe instead of contaminating video with an abstract placeholder shape
+            } finally {
+              doneCount += 1;
+              setStreamingStatus(`Generating animated keyframes (${doneCount}/${plannedShots.length})...`);
+            }
+          })
+        );
+        const validFrames = framesByIdx.filter((f): f is VideoStoryboardFrame => Boolean(f?.imageDataUrl));
+        if (validFrames.length > 0) {
+          finalBlueprint = {
+            ...generated.blueprint,
+            videoMode: 'storyboard',
+            videoFrames: validFrames,
+          };
+          resolvedEngine = 'cloud';
+        } else {
+          finalBlueprint = {
+            ...generated.blueprint,
+            rasterImageDataUrl: undefined,
+            customSvg: undefined,
+            videoMode: 'scene',
+            videoFrames: undefined,
+          };
+          resolvedEngine = 'local';
+        }
+      }
+
+      const thumbDataUrl = await renderBlueprintToThumbnailDataUrlAsync(finalBlueprint);
       const mediaPayload: ChatMessageMedia = {
         kind: params.kind,
-        prompt: generated.blueprint.prompt,
-        style: generated.blueprint.style,
-        aspectRatio: generated.blueprint.aspectRatio,
-        durationSec: generated.blueprint.durationSec,
-        seed: generated.blueprint.seed,
-        engine: generated.engineUsed,
-        blueprint: generated.blueprint,
+        prompt: finalBlueprint.prompt,
+        style: finalBlueprint.style,
+        aspectRatio: finalBlueprint.aspectRatio,
+        durationSec: finalBlueprint.durationSec,
+        seed: finalBlueprint.seed,
+        engine: resolvedEngine,
+        blueprint: finalBlueprint,
         imageDataUrl: thumbDataUrl,
       };
 
@@ -432,12 +511,12 @@ export function ChatWorkspace({
       saveMediaGenerationApi({
         kind: params.kind,
         prompt: params.promptText,
-        style: generated.blueprint.style,
-        aspectRatio: generated.blueprint.aspectRatio,
-        durationSec: generated.blueprint.durationSec,
-        seed: generated.blueprint.seed,
-        engine: generated.engineUsed,
-        blueprint: generated.blueprint,
+        style: finalBlueprint.style,
+        aspectRatio: finalBlueprint.aspectRatio,
+        durationSec: finalBlueprint.durationSec,
+        seed: finalBlueprint.seed,
+        engine: resolvedEngine,
+        blueprint: finalBlueprint,
         imageDataUrl: thumbDataUrl,
       }).catch(() => {});
 

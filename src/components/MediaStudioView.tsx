@@ -23,6 +23,8 @@ import type {
   MediaGenerationRecord,
   MediaQuality,
   SceneBlueprint,
+  VideoAnimationMode,
+  VideoStoryboardFrame,
 } from '../types';
 import {
   MAX_VIDEO_DURATION_SEC,
@@ -33,14 +35,19 @@ import {
   normalizeVideoDuration,
   renderBlueprintToSvg,
 } from '../shared/mediaEngine';
+import { buildVideoStoryboardFrames } from '../shared/videoStoryboard';
 import {
-  drawCustomSvgSceneFrame,
   drawSceneFrame,
   loadBlueprintArtworkImage,
   recordBlueprintToWebmVideo,
   renderBlueprintToPngDataUrlAsync,
   renderBlueprintToThumbnailDataUrlAsync,
 } from '../lib/canvasMediaRenderer';
+import {
+  drawMultiShotStoryboardFrame,
+  drawSingleImageKineticFrame,
+  preloadStoryboardShots,
+} from '../lib/videoStoryboardRenderer';
 import {
   deleteMediaGenerationApi,
   fetchMediaGenerations,
@@ -127,11 +134,14 @@ export function MediaStudioView({
   const [aspectRatio, setAspectRatio] = useState<MediaAspectRatio>('16:9');
   const [quality, setQuality] = useState<MediaQuality>('hd');
   const [batchCount, setBatchCount] = useState<number>(1);
-  const [durationSec, setDurationSec] = useState<number>(5);
+  const [durationSec, setDurationSec] = useState<number>(6);
+  const [videoMode, setVideoMode] = useState<VideoAnimationMode>('storyboard');
+  const [storyboardFrameCount, setStoryboardFrameCount] = useState<number>(3);
   const [ambientAudio, setAmbientAudio] = useState<boolean>(false);
   const [seedInput, setSeedInput] = useState<string>('');
 
   const [generating, setGenerating] = useState(false);
+  const [generationStatus, setGenerationStatus] = useState<string>('');
   const [encodeProgress, setEncodeProgress] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -212,18 +222,24 @@ export function MediaStudioView({
     canvas.width = dims.width;
     canvas.height = dims.height;
 
-    const durMs = Math.max(3, activeBlueprint.durationSec || 4) * 1000;
+    const durMs = Math.max(3, activeBlueprint.durationSec || 5) * 1000;
+    const hasStoryboardFrames = Boolean(
+      activeBlueprint.videoFrames?.some((f) => Boolean(f.imageDataUrl))
+    );
     const hasArtwork = Boolean(activeBlueprint.rasterImageDataUrl || activeBlueprint.customSvg);
     let rafId = 0;
     let cancelled = false;
+    let loadedShots: Awaited<ReturnType<typeof preloadStoryboardShots>> = [];
     let artworkImg: HTMLImageElement | null = null;
     const started = performance.now();
 
     const drawCurrent = (now: number) => {
       const progress = liveCanvasPlaying ? ((now - started) % durMs) / durMs : 0.25;
-      if (artworkImg) {
-        drawCustomSvgSceneFrame(ctx, artworkImg, activeBlueprint, dims.width, dims.height, progress, true);
-      } else if (!hasArtwork) {
+      if (loadedShots.length > 0) {
+        drawMultiShotStoryboardFrame(ctx, loadedShots, activeBlueprint, dims.width, dims.height, progress);
+      } else if (artworkImg) {
+        drawSingleImageKineticFrame(ctx, artworkImg, activeBlueprint, dims.width, dims.height, progress);
+      } else if (!hasArtwork && !hasStoryboardFrames) {
         drawSceneFrame(ctx, activeBlueprint, dims.width, dims.height, progress);
       }
     };
@@ -236,7 +252,16 @@ export function MediaStudioView({
       }
     };
 
-    if (hasArtwork) {
+    if (hasStoryboardFrames) {
+      preloadStoryboardShots(activeBlueprint.videoFrames).then((shots) => {
+        if (cancelled) return;
+        loadedShots = shots;
+        drawCurrent(performance.now());
+        if (liveCanvasPlaying) {
+          rafId = requestAnimationFrame(tick);
+        }
+      });
+    } else if (hasArtwork) {
       loadBlueprintArtworkImage(activeBlueprint).then((img) => {
         if (cancelled) return;
         artworkImg = img;
@@ -272,12 +297,34 @@ export function MediaStudioView({
     setErrorMsg(null);
     setGenerating(true);
     setEncodeProgress(targetKind === 'video' ? 5 : 0);
+    setGenerationStatus(
+      targetKind === 'video'
+        ? videoMode === 'storyboard' && engineMode === 'cloud'
+          ? `Generating keyframes (0/${storyboardFrameCount})...`
+          : 'Building animated scene...'
+        : ''
+    );
 
     const parsedSeed = seedInput.trim() ? Number(seedInput.trim()) : undefined;
     const validSeed = parsedSeed && Number.isFinite(parsedSeed) && parsedSeed > 0 ? Math.floor(parsedSeed) : undefined;
 
-    const safeDuration = normalizeVideoDuration(durationSec, 5);
+    const safeDuration = normalizeVideoDuration(durationSec, 6);
     const totalImages = targetKind === 'image' ? Math.max(1, Math.min(8, batchCount)) : 1;
+
+    const effectiveEngine: EngineMode =
+      targetKind === 'video' && videoMode === 'scene' ? 'local' : engineMode;
+    const useStoryboardCloud =
+      targetKind === 'video' && videoMode === 'storyboard' && effectiveEngine === 'cloud';
+    const plannedShots: VideoStoryboardFrame[] = useStoryboardCloud
+      ? buildVideoStoryboardFrames({
+          prompt: targetPrompt,
+          style: targetStyle,
+          aspectRatio,
+          seed: validSeed,
+          durationSec: safeDuration,
+          frameCount: storyboardFrameCount,
+        })
+      : [];
 
     try {
       const res = await generateMediaBlueprintApi({
@@ -287,10 +334,16 @@ export function MediaStudioView({
         aspectRatio,
         quality,
         durationSec: safeDuration,
-        seed: validSeed,
-        engine: engineMode,
+        seed: useStoryboardCloud && plannedShots[0] ? plannedShots[0].seed : validSeed,
+        engine: effectiveEngine,
         ambientAudio,
-        variationHint: totalImages > 1 ? BATCH_VARIATION_HINTS[0] : undefined,
+        preferProvider: useStoryboardCloud ? 'aihorde' : 'auto',
+        variationHint:
+          useStoryboardCloud && plannedShots[0]
+            ? plannedShots[0].promptHint
+            : totalImages > 1
+            ? BATCH_VARIATION_HINTS[0]
+            : undefined,
       });
 
       setActiveEngineUsed(res.engineUsed);
@@ -385,9 +438,103 @@ export function MediaStudioView({
         );
       } else {
         setBatchResults([]);
-        const videoBp: SceneBlueprint = { ...res.blueprint, quality, durationSec: safeDuration };
+        const videoEngineReq: EngineMode = useStoryboardCloud ? 'cloud' : 'local';
+
+        let populatedFrames: VideoStoryboardFrame[] = [];
+        let primaryUsedEngine: EngineMode = res.engineUsed;
+        let failedShotCount = 0;
+
+        if (useStoryboardCloud && plannedShots.length > 0) {
+          let completedCount = 0;
+          const resultsByIdx: Array<VideoStoryboardFrame | null> = new Array(plannedShots.length).fill(null);
+
+          // Only accept genuine neural raster images — NEVER insert abstract SVG placeholder diamonds into a real AI video
+          if (res.blueprint.rasterImageDataUrl) {
+            resultsByIdx[0] = {
+              ...plannedShots[0],
+              imageDataUrl: res.blueprint.rasterImageDataUrl,
+              provider: res.blueprint.neuralProvider,
+            };
+          } else {
+            failedShotCount += 1;
+          }
+          completedCount = 1;
+          setGenerationStatus(`Generating keyframes (${completedCount}/${plannedShots.length})...`);
+          setActiveBlueprint({
+            ...res.blueprint,
+            quality,
+            durationSec: safeDuration,
+            videoMode: 'storyboard',
+            videoFrames: resultsByIdx.filter((f): f is VideoStoryboardFrame => Boolean(f?.imageDataUrl)),
+          });
+          setActiveSvg(res.svg);
+
+          // Shots 1..N run in parallel on the same AI Horde realistic/style model pool for coherent look & lighting
+          await Promise.all(
+            plannedShots.slice(1).map(async (shot) => {
+              try {
+                const shotRes = await generateMediaBlueprintApi({
+                  kind: 'video',
+                  prompt: targetPrompt,
+                  style: targetStyle,
+                  aspectRatio,
+                  quality: 'standard',
+                  durationSec: safeDuration,
+                  seed: shot.seed,
+                  engine: 'cloud',
+                  ambientAudio,
+                  variationHint: shot.promptHint,
+                  preferProvider: 'aihorde',
+                });
+                if (shotRes.blueprint.rasterImageDataUrl) {
+                  resultsByIdx[shot.index] = {
+                    ...shot,
+                    imageDataUrl: shotRes.blueprint.rasterImageDataUrl,
+                    provider: shotRes.blueprint.neuralProvider,
+                  };
+                  primaryUsedEngine = 'cloud';
+                } else {
+                  failedShotCount += 1;
+                }
+              } catch {
+                failedShotCount += 1;
+              } finally {
+                completedCount += 1;
+                setGenerationStatus(`Generating keyframes (${completedCount}/${plannedShots.length})...`);
+                setEncodeProgress(Math.min(25, Math.round((completedCount / plannedShots.length) * 25)));
+                setActiveBlueprint((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        videoFrames: resultsByIdx.filter((f): f is VideoStoryboardFrame => Boolean(f?.imageDataUrl)),
+                      }
+                    : prev
+                );
+              }
+            })
+          );
+
+          populatedFrames = resultsByIdx.filter((f): f is VideoStoryboardFrame => Boolean(f?.imageDataUrl));
+        }
+
+        const hasRealNeuralFrames = populatedFrames.length > 0;
+        const videoBp: SceneBlueprint = {
+          ...res.blueprint,
+          quality,
+          durationSec: safeDuration,
+          videoMode: useStoryboardCloud && hasRealNeuralFrames ? 'storyboard' : 'scene',
+          videoFrames: hasRealNeuralFrames ? populatedFrames : undefined,
+        };
+        if (videoEngineReq === 'local' || (useStoryboardCloud && !hasRealNeuralFrames)) {
+          videoBp.rasterImageDataUrl = undefined;
+          videoBp.customSvg = undefined;
+          primaryUsedEngine = 'local';
+        }
+
         setActiveBlueprint(videoBp);
+        setActiveEngineUsed(primaryUsedEngine);
         setActiveSvg(res.svg);
+        setGenerationStatus('Encoding WebM video...');
 
         const controller = new AbortController();
         recordAbortRef.current = controller;
@@ -404,6 +551,10 @@ export function MediaStudioView({
         setLiveCanvasPlaying(true);
 
         const thumbDataUrl = await renderBlueprintToThumbnailDataUrlAsync(videoBp);
+        const persistedVideoBp: SceneBlueprint = {
+          ...videoBp,
+          videoFrames: hasRealNeuralFrames ? populatedFrames.slice(0, 4) : undefined,
+        };
         const saved = await saveMediaGenerationApi({
           kind: 'video',
           prompt: targetPrompt,
@@ -411,20 +562,37 @@ export function MediaStudioView({
           aspectRatio: videoBp.aspectRatio,
           durationSec: videoBp.durationSec,
           seed: videoBp.seed,
-          engine: res.engineUsed,
-          blueprint: videoBp,
+          engine: primaryUsedEngine,
+          blueprint: persistedVideoBp,
           imageDataUrl: thumbDataUrl || encoded.posterDataUrl,
         });
 
         setLibrary((prev) => [saved, ...prev]);
         onActivityRecorded();
-        onNotify(`Animated ${videoBp.durationSec}s video generated and saved to library.`);
+        if (populatedFrames.length > 1) {
+          onNotify(
+            failedShotCount > 0
+              ? `Saved ${populatedFrames.length}-shot video (${failedShotCount} busy AI shot skipped — no placeholder frames added).`
+              : `Animated ${populatedFrames.length}-shot ${videoBp.durationSec}s storyboard video saved to library.`
+          );
+        } else if (populatedFrames.length === 1) {
+          onNotify(
+            `Animated ${videoBp.durationSec}s video from 1 AI keyframe (extra GPU shots were busy — skipped placeholders).`
+          );
+        } else if (useStoryboardCloud) {
+          onNotify(
+            `Free AI image queues were busy, so Axiom rendered an instant ${videoBp.durationSec}s Live 30fps Scene video instead.`
+          );
+        } else {
+          onNotify(`Animated ${videoBp.durationSec}s scene video saved to library.`);
+        }
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to generate media.');
     } finally {
       recordAbortRef.current = null;
       setGenerating(false);
+      setGenerationStatus('');
       setEncodeProgress(0);
     }
   };
@@ -749,6 +917,56 @@ export function MediaStudioView({
           {kind === 'video' && (
             <div className="space-y-3 pt-1 border-t border-[#E4E7EC]">
               <div>
+                <span className="block text-xs font-medium text-[#475569] mb-1.5">Animation Mode</span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setVideoMode('storyboard')}
+                    className={`px-2 py-1.5 text-xs font-medium rounded border transition-colors ${
+                      videoMode === 'storyboard'
+                        ? 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]'
+                        : 'bg-white text-[#475569] border-[#E4E7EC] hover:bg-[#F4F5F7]'
+                    }`}
+                  >
+                    Multi-Shot AI
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVideoMode('scene')}
+                    className={`px-2 py-1.5 text-xs font-medium rounded border transition-colors ${
+                      videoMode === 'scene'
+                        ? 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]'
+                        : 'bg-white text-[#475569] border-[#E4E7EC] hover:bg-[#F4F5F7]'
+                    }`}
+                  >
+                    Live 30fps Scene
+                  </button>
+                </div>
+              </div>
+              {videoMode === 'storyboard' && (
+                <div>
+                  <span className="block text-xs font-medium text-[#475569] mb-1.5">
+                    Keyframes (Distinct Shots)
+                  </span>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {[2, 3, 4].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setStoryboardFrameCount(n)}
+                        className={`py-1 text-xs font-mono tabular-nums rounded border transition-colors ${
+                          storyboardFrameCount === n
+                            ? 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE] font-semibold'
+                            : 'bg-white text-[#475569] border-[#E4E7EC] hover:bg-[#F4F5F7]'
+                        }`}
+                      >
+                        {n} shots
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label htmlFor="media-duration-input" className="text-xs font-medium text-[#475569]">
                     Duration (1–120s)
@@ -846,7 +1064,9 @@ export function MediaStudioView({
               {generating ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  {kind === 'video' ? `Recording WebM (${encodeProgress}%)` : `Rendering ${batchCount > 1 ? `${batchCount} PNGs` : 'PNG'}...`}
+                  {kind === 'video'
+                    ? generationStatus || `Recording WebM (${encodeProgress}%)`
+                    : `Rendering ${batchCount > 1 ? `${batchCount} PNGs` : 'PNG'}...`}
                 </>
               ) : kind === 'video' ? (
                 <>
@@ -873,7 +1093,7 @@ export function MediaStudioView({
           </div>
 
           <p className="text-[11px] text-[#64748B] leading-relaxed">
-            Unlimited free generations built directly into Axiom — no daily caps, no paid API keys, up to 2K PNG batches and 120s WebM clips.
+            100% free keyless mode: Multi-Shot AI creates distinct keyframes with animated camera cuts & transitions; Live 30fps Scene renders instant moving characters, vehicles, weather & physics. (Paid GPU video models like Veo/Omni are disabled.)
           </p>
         </section>
 
@@ -947,6 +1167,41 @@ export function MediaStudioView({
                 </div>
               )}
             </div>
+
+            {/* Storyboard Keyframe Filmstrip */}
+            {activeKind === 'video' && activeBlueprint?.videoFrames && activeBlueprint.videoFrames.length > 0 && (
+              <div data-testid="storyboard-filmstrip" className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[#64748B]">
+                  Storyboard Keyframes ({activeBlueprint.videoFrames.length} shots blended with camera choreography & transitions)
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {activeBlueprint.videoFrames.map((frame) => (
+                    <div
+                      key={`${frame.index}-${frame.seed}`}
+                      className="rounded overflow-hidden border border-[#E4E7EC] bg-[#0F172A]"
+                    >
+                      {frame.imageDataUrl ? (
+                        <img
+                          src={frame.imageDataUrl}
+                          alt={`Shot ${frame.index + 1}: ${frame.label}`}
+                          className="w-full aspect-video object-cover block"
+                        />
+                      ) : (
+                        <div className="w-full aspect-video flex items-center justify-center text-[10px] text-[#94A3B8]">
+                          Rendering…
+                        </div>
+                      )}
+                      <div className="px-1.5 py-1 bg-white text-[10px] flex items-center justify-between gap-1 text-[#475569]">
+                        <span className="font-medium truncate">
+                          {frame.index + 1}. {frame.label}
+                        </span>
+                        <span className="font-mono text-[#64748B] shrink-0">{frame.cameraMotion}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Batch Variation Strip */}
             {activeKind === 'image' && batchResults.length > 1 && (

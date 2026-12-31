@@ -150,4 +150,12 @@ test('sanitizeGeneratedSvg strips dangerous tags/handlers and normalizes valid b
   assert.equal(renderBlueprintToSvg(bp), clean);
 });
 
+test('parsePromptToSceneBlueprint detects walking human subjects instead of abstract diamond fallback', () => {
+  const bp = parsePromptToSceneBlueprint({ prompt: 'A man walking', aspectRatio: '16:9' });
+  assert.ok(bp.elements.includes('person'));
+  assert.ok(!bp.elements.includes('crystal'));
+  assert.ok(!bp.elements.includes('abstract'));
+  assert.ok(bp.elements.includes('city'));
+});
+
 

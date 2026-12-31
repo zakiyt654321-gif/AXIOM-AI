@@ -62,6 +62,7 @@ import {
   extractTitleFromHtml,
 } from './src/server/appBuilder';
 import { normalizePlaygroundTurns } from './src/shared/playgroundSnippets';
+import { callFreeCloudText, parseStopSequences } from './src/shared/freeCloudText';
 import {
   FLAGSHIP_TIERS,
   formatClaudeResponse,
@@ -354,6 +355,10 @@ async function startServer() {
       typeof body.variationHint === 'string' && body.variationHint.trim()
         ? body.variationHint.trim().slice(0, 200)
         : undefined;
+    const preferProvider: 'auto' | 'pollinations' | 'aihorde' =
+      body.preferProvider === 'aihorde' || body.preferProvider === 'pollinations'
+        ? body.preferProvider
+        : 'auto';
 
     let blueprint = parsePromptToSceneBlueprint({
       prompt,
@@ -367,7 +372,7 @@ async function startServer() {
 
     let engineUsed: EngineMode = 'local';
     if (requestedEngine === 'cloud') {
-      const enhanced = await enhanceSceneBlueprintWithCloud(blueprint, variationHint);
+      const enhanced = await enhanceSceneBlueprintWithCloud(blueprint, variationHint, preferProvider);
       blueprint = enhanced.blueprint;
       engineUsed = enhanced.enhanced ? 'cloud' : 'local';
     }
@@ -557,7 +562,7 @@ async function startServer() {
       }));
 
     // 1. Local Engine path (instant, 100% self-contained)
-    if (requestedEngine === 'local' || !process.env.GEMINI_API_KEY?.trim()) {
+    if (requestedEngine === 'local') {
       const built = buildLocalInteractiveApp(prompt, currentCode || undefined);
       const latencyMs = Date.now() - started;
       recordRequestLog({
@@ -579,7 +584,7 @@ async function startServer() {
       return;
     }
 
-    // 2. Free Cloud path (live AI HTML5 app builder with automatic fallback to Local Engine)
+    // 2. Free Cloud path (keyless live AI HTML5 builder when GEMINI_API_KEY is absent, or Gemini if configured)
     const userTurnContent = currentCode.trim()
       ? [
           'Here is the current working HTML app code:',
@@ -596,20 +601,43 @@ async function startServer() {
         ].join('\n');
 
     try {
-      const result = await generateModelReply({
-        baseModel: 'gemini-3.1-flash-lite',
-        systemInstruction: BUILDER_SYSTEM_INSTRUCTION,
-        thinkingLevel: 'MINIMAL',
-        includeThoughts: false,
-        responseFormat: 'text',
-        enableSearchGrounding: false,
-        messages: [...recentHistory, { role: 'user', content: userTurnContent }],
-      });
+      let rawText = '';
+      let promptTokens = Math.ceil(userTurnContent.length / 4);
+      let completionTokens = 0;
 
-      const html = extractRunnableHtml(result.text);
+      if (process.env.GEMINI_API_KEY?.trim()) {
+        const result = await generateModelReply({
+          baseModel: 'gemini-3.1-flash-lite',
+          systemInstruction: BUILDER_SYSTEM_INSTRUCTION,
+          thinkingLevel: 'MINIMAL',
+          includeThoughts: false,
+          responseFormat: 'text',
+          enableSearchGrounding: false,
+          messages: [...recentHistory, { role: 'user', content: userTurnContent }],
+        });
+        rawText = result.text;
+        promptTokens = result.usage.promptTokens;
+        completionTokens = result.usage.completionTokens;
+      } else {
+        const cloud = await callFreeCloudText({
+          messages: [
+            { role: 'system', content: BUILDER_SYSTEM_INSTRUCTION },
+            ...recentHistory.map((m) => ({ role: m.role, content: m.content })),
+            { role: 'user', content: userTurnContent },
+          ],
+          temperature: 0.45,
+          maxTokens: 4096,
+          timeoutMs: 45_000,
+        });
+        rawText = cloud.text;
+        promptTokens = cloud.usage.promptTokens;
+        completionTokens = cloud.usage.completionTokens;
+      }
+
+      const html = extractRunnableHtml(rawText);
       if (html) {
         const title = extractTitleFromHtml(html, prompt);
-        const summary = extractBuildSummary(result.text, title);
+        const summary = extractBuildSummary(rawText, title);
         const latencyMs = Date.now() - started;
 
         recordRequestLog({
@@ -620,8 +648,8 @@ async function startServer() {
           apiKeyName: null,
           statusCode: 200,
           latencyMs,
-          inputTokens: result.usage.promptTokens,
-          outputTokens: result.usage.completionTokens,
+          inputTokens: promptTokens,
+          outputTokens: completionTokens || Math.ceil(html.length / 4),
           promptPreview: prompt,
           requestPayload: { prompt, engineMode: 'cloud', hasCurrentCode: Boolean(currentCode) },
           responsePayload: { title, summary, engineUsed: 'cloud' },
@@ -638,7 +666,7 @@ async function startServer() {
         return;
       }
     } catch {
-      // Gracefully fall back to Local Engine so Build Mode never breaks
+      // Gracefully fall back to upgraded Local Engine so Build Mode never breaks
     }
 
     const fallback = buildLocalInteractiveApp(prompt, currentCode || undefined);
@@ -684,7 +712,17 @@ async function startServer() {
         ? 'cloud'
         : getGatewaySettings().defaultEngineMode;
 
+    const topP = typeof body.topP === 'number' && Number.isFinite(body.topP)
+      ? Math.max(0.05, Math.min(1, body.topP))
+      : undefined;
+    const stopSequences = Array.isArray(body.stopSequences)
+      ? body.stopSequences.filter((s: unknown): s is string => typeof s === 'string' && s.trim().length > 0).slice(0, 8)
+      : typeof body.stopSequences === 'string'
+      ? parseStopSequences(body.stopSequences)
+      : [];
+
     const latestPrompt = turns[turns.length - 1].content;
+    const priorHistory = turns.slice(0, -1);
 
     // Set up SSE headers
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -696,13 +734,17 @@ async function startServer() {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    // 1. Local Engine path
-    if (engineMode === 'local' || !process.env.GEMINI_API_KEY?.trim()) {
+    const runLocalFallback = (notice?: string) => {
       const localResult = generateLocalChatReply({
         prompt: latestPrompt,
         systemInstruction,
         responseFormat,
-        historyCount: turns.length - 1,
+        historyCount: priorHistory.length,
+        history: priorHistory,
+        thinkingLevel,
+        temperature,
+        maxOutputTokens,
+        stopSequences,
       });
       if (includeThoughts && localResult.thinkingText) {
         sendEvent('thought', { text: localResult.thinkingText });
@@ -720,7 +762,7 @@ async function startServer() {
         inputTokens: localResult.inputTokens,
         outputTokens: localResult.outputTokens,
         promptPreview: latestPrompt.slice(0, 120),
-        requestPayload: { modelSlug, temperature, maxOutputTokens, responseFormat, engineMode: 'local' },
+        requestPayload: { modelSlug, temperature, topP, maxOutputTokens, responseFormat, engineMode: 'local' },
         responsePayload: { preview: localResult.text.slice(0, 400) },
         retrievedChunks: [],
       });
@@ -728,6 +770,7 @@ async function startServer() {
         latencyMs,
         executedEngine: 'axiom-local',
         citations: [],
+        fallbackNotice: notice ?? null,
         usage: {
           promptTokens: localResult.inputTokens,
           completionTokens: localResult.outputTokens,
@@ -735,7 +778,66 @@ async function startServer() {
         },
       });
       res.end();
+    };
+
+    // 1. Local Engine path
+    if (engineMode === 'local') {
+      runLocalFallback();
       return;
+    }
+
+    // 2. Keyless Free Cloud path (when GEMINI_API_KEY is not configured)
+    if (!process.env.GEMINI_API_KEY?.trim()) {
+      try {
+        const messages = [
+          ...(systemInstruction.trim()
+            ? [{ role: 'system' as const, content: systemInstruction.trim() }]
+            : []),
+          ...turns.map((t) => ({ role: t.role, content: t.content })),
+        ];
+        const cloud = await callFreeCloudText({
+          messages,
+          temperature,
+          topP,
+          maxTokens: maxOutputTokens,
+          stopSequences,
+          responseFormat,
+          timeoutMs: 28_000,
+        });
+        if (includeThoughts) {
+          sendEvent('thought', {
+            text: `Executed on ${cloud.modelUsed} (keyless Free Cloud · temp=${temperature.toFixed(2)}, thinking=${thinkingLevel}).`,
+          });
+        }
+        sendEvent('delta', { text: cloud.text });
+        const latencyMs = Date.now() - started;
+        recordRequestLog({
+          source: 'playground',
+          protocol: 'chat',
+          endpoint: '/api/playground/run',
+          modelSlug: cloud.modelUsed,
+          apiKeyName: null,
+          statusCode: 200,
+          latencyMs,
+          inputTokens: cloud.usage.promptTokens,
+          outputTokens: cloud.usage.completionTokens,
+          promptPreview: latestPrompt.slice(0, 120),
+          requestPayload: { modelSlug, temperature, topP, maxOutputTokens, responseFormat, engineMode: 'cloud' },
+          responsePayload: { preview: cloud.text.slice(0, 400) },
+          retrievedChunks: [],
+        });
+        sendEvent('done', {
+          latencyMs,
+          executedEngine: cloud.modelUsed,
+          citations: [],
+          usage: cloud.usage,
+        });
+        res.end();
+        return;
+      } catch {
+        runLocalFallback('Free Cloud was busy — answered instantaneously with Axiom Local Engine.');
+        return;
+      }
     }
 
     // 2. Free Cloud path (gemini-4-hydrogen / gemini-3.1-flash-lite with automatic failover)

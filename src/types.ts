@@ -55,7 +55,8 @@ export type SceneElementKind =
   | 'volcano'
   | 'rainbow'
   | 'sword'
-  | 'book';
+  | 'book'
+  | 'person';
 
 export type SceneWeather =
   | 'none'
@@ -68,6 +69,29 @@ export type SceneWeather =
   | 'sparkles';
 
 export type CameraMotionKind = 'pan-right' | 'pan-left' | 'zoom-in' | 'zoom-out' | 'orbit';
+export type StoryboardCameraMove =
+  | 'pan-right'
+  | 'pan-left'
+  | 'dolly-in'
+  | 'zoom-out'
+  | 'tilt-up'
+  | 'orbit';
+export type StoryboardTransitionKind = 'crossfade' | 'whip-left' | 'whip-right' | 'light-flash';
+export type VideoAnimationMode = 'storyboard' | 'scene';
+
+export interface VideoStoryboardFrame {
+  index: number;
+  label: string;
+  promptHint: string;
+  cameraMotion: StoryboardCameraMove;
+  transition: StoryboardTransitionKind;
+  seed: number;
+  start01: number;
+  end01: number;
+  imageDataUrl?: string;
+  provider?: string;
+}
+
 export type MediaQuality = 'standard' | 'hd' | 'ultra';
 export type SceneLayoutKind = 'landscape' | 'portrait' | 'interior' | 'space' | 'underwater' | 'abstract';
 
@@ -104,6 +128,10 @@ export interface SceneBlueprint {
   rasterImageDataUrl?: string;
   /** Identifier of the free neural engine that rendered rasterImageDataUrl */
   neuralProvider?: string;
+  /** Free multi-shot storyboard keyframes for genuine multi-beat animated videos */
+  videoFrames?: VideoStoryboardFrame[];
+  /** Video mode: multi-frame AI storyboard film vs instant live animated procedural scene */
+  videoMode?: VideoAnimationMode;
 }
 
 export interface ChatMessageMedia {

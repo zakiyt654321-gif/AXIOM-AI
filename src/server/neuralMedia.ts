@@ -21,8 +21,23 @@ const STYLE_DIFFUSION_SUFFIX: Record<MediaArtStyle, string> = {
     'intricate cyanotype architectural blueprint technical drawing, crisp white linework on deep cobalt blue grid paper, fine schematic precision',
 };
 
-const NEGATIVE_PROMPT =
+const PORTRAIT_NEGATIVE_PROMPT =
   'nsfw, nude, naked, topless, explicit, cropped head, cut off head, blurry, low quality, deformed, mutated, ugly, stick figure, smiley face, crude doodle, bad anatomy, extra limbs, watermark, text overlay';
+
+const ACTION_FULL_BODY_NEGATIVE_PROMPT =
+  'nsfw, nude, naked, topless, explicit, close-up portrait, headshot, bust shot, cropped legs, cut off feet, medieval armor, fantasy costume, blurry, low quality, deformed, mutated, ugly, bad anatomy, extra limbs, watermark, text overlay';
+
+const ACTION_FULL_BODY_REGEX =
+  /\b(walking|walk|walks|strolling|stroll|striding|stride|running|run|runs|jogging|jog|sprinting|hiking|marching|dancing|jumping|leaping|climbing|cycling|biking|riding|swimming|flying|skating|wandering|stepping|crossing|full[\s-]?body|head[\s-]?to[\s-]?toe)\b/i;
+
+const EXPLICIT_PORTRAIT_REGEX = /\b(portrait|headshot|close[\s-]?up|selfie|face|bust)\b/i;
+
+const FANTASY_GENRE_REGEX =
+  /\b(armor|armour|knight|samurai|sword|castle|dragon|wizard|witch|medieval|fantasy|magic|angel|goddess|god|demon|elf|warrior|sci-?fi|cyberpunk|space|astronaut|pirate|ninja)\b/i;
+
+export function isFullBodyActionPrompt(text: string): boolean {
+  return ACTION_FULL_BODY_REGEX.test(text) && !EXPLICIT_PORTRAIT_REGEX.test(text);
+}
 
 /**
  * Strips natural-language command prefixes like "Generate an image of ..."
@@ -43,6 +58,7 @@ export function stripMediaCommandPrefix(rawPrompt: string): string {
 
 /**
  * Composes a vivid diffusion prompt honoring the user's exact subject, chosen style, and optional variation direction.
+ * Full-body action prompts (like "A man walking") get wide full-body tracking framing instead of a static headshot.
  */
 export function buildDiffusionPrompt(
   rawPrompt: string,
@@ -51,19 +67,26 @@ export function buildDiffusionPrompt(
 ): string {
   const subject = stripMediaCommandPrefix(rawPrompt);
   const styleSuffix = STYLE_DIFFUSION_SUFFIX[style] ?? STYLE_DIFFUSION_SUFFIX.editorial;
-  const parts = [subject];
-  if (
-    /\b(human|person|woman|man|girl|boy|portrait|character|warrior|angel|goddess|god|hero|queen|king|princess|prince|form|figure)\b/i.test(
+  const hasHuman =
+    /\b(human|person|woman|man|girl|boy|portrait|character|warrior|angel|goddess|god|hero|queen|king|princess|prince|form|figure|walker|runner|hiker|pedestrian)\b/i.test(
       subject
-    )
-  ) {
+    );
+  const fullBodyAction = isFullBodyActionPrompt(subject);
+  const variationRequestsWide = Boolean(variationHint && /\bfull[\s-]?body|wide|side-profile|low-angle\b/i.test(variationHint));
+
+  const parts = [subject];
+  if (fullBodyAction || variationRequestsWide) {
+    parts.push(
+      'full-body wide shot showing entire figure from head to shoes on the ground, natural candid motion, fully clothed, realistic background depth'
+    );
+  } else if (hasHuman) {
     parts.push('well-framed head-and-shoulders portrait with full face clearly visible, fully clothed, tasteful attire');
   }
   parts.push(styleSuffix);
   if (variationHint?.trim()) {
     parts.push(variationHint.trim());
   }
-  return parts.join(', ').slice(0, 650);
+  return parts.join(', ').slice(0, 680);
 }
 
 /**
@@ -205,17 +228,52 @@ async function generateWithPollinations(
   }
 }
 
-/**
- * Backup Free Neural Engine: AI Horde (community GPU Stable Diffusion cluster, anonymous free tier, zero API key).
- */
-async function generateWithAiHorde(
+function pickAiHordeModels(style: MediaArtStyle, rawPrompt: string): string[] {
+  if (style === 'pixel' || style === 'watercolor') {
+    return ['RevAnimated', 'Anything v5', 'Dreamshaper', 'Deliberate'];
+  }
+  if (FANTASY_GENRE_REGEX.test(rawPrompt)) {
+    return ['Dreamshaper', 'RevAnimated', 'Deliberate', 'AbsoluteReality'];
+  }
+  // Keep realistic everyday subjects (e.g. "a man walking") on photorealistic models so they never morph into fantasy armor
+  return [
+    'AbsoluteReality',
+    'EpicRealism',
+    'CyberRealistic',
+    'Deliberate',
+    "ICBINP - I Can't Believe It's Not Photography",
+  ];
+}
+
+async function submitAndPollAiHorde(
   diffusionPrompt: string,
+  negativePrompt: string,
   aspectRatio: MediaAspectRatio,
-  seed: number
+  seed: number,
+  models?: string[]
 ): Promise<NeuralImageResult | null> {
   const { width, height } = getNeuralDimensions(aspectRatio, 'aihorde');
 
   try {
+    const bodyPayload: Record<string, unknown> = {
+      prompt: `${diffusionPrompt} ### ${negativePrompt}`,
+      params: {
+        width,
+        height,
+        steps: 16,
+        cfg_scale: 7,
+        sampler_name: 'k_euler_a',
+        seed: String(seed),
+        n: 1,
+      },
+      nsfw: false,
+      censor_nsfw: true,
+      r2: true,
+    };
+    if (models && models.length > 0) {
+      bodyPayload.models = models;
+    }
+
     const submitRes = await fetchWithTimeout(
       'https://aihorde.net/api/v2/generate/async',
       {
@@ -225,31 +283,7 @@ async function generateWithAiHorde(
           apikey: '0000000000',
           'Client-Agent': 'AxiomAI:1.0:free',
         },
-        body: JSON.stringify({
-          prompt: `${diffusionPrompt} ### ${NEGATIVE_PROMPT}`,
-          params: {
-            width,
-            height,
-            steps: 12,
-            cfg_scale: 7,
-            sampler_name: 'k_euler',
-            seed: String(seed),
-            n: 1,
-          },
-          nsfw: false,
-          censor_nsfw: true,
-          models: [
-            'Dreamshaper',
-            'AbsoluteReality',
-            'Deliberate',
-            'Anything v5',
-            'EpicRealism',
-            'CyberRealistic',
-            'RevAnimated',
-            "ICBINP - I Can't Believe It's Not Photography",
-          ],
-          r2: true,
-        }),
+        body: JSON.stringify(bodyPayload),
       },
       10_000
     );
@@ -262,8 +296,8 @@ async function generateWithAiHorde(
     const jobId = submitJson.id;
     if (!jobId) return null;
 
-    // Poll cleanly up to ~48 seconds so community GPU queues finish reliably
-    for (let attempt = 0; attempt < 24; attempt++) {
+    // Poll cleanly up to ~52 seconds so community GPU queues finish reliably
+    for (let attempt = 0; attempt < 26; attempt++) {
       await sleep(2_000);
       const checkRes = await fetchWithTimeout(
         `https://aihorde.net/api/v2/generate/check/${encodeURIComponent(jobId)}`,
@@ -323,15 +357,89 @@ async function generateWithAiHorde(
 }
 
 /**
+ * Backup Free Neural Engine: AI Horde (community GPU Stable Diffusion cluster, anonymous free tier, zero API key).
+ */
+async function generateWithAiHorde(
+  diffusionPrompt: string,
+  aspectRatio: MediaAspectRatio,
+  seed: number,
+  style: MediaArtStyle,
+  rawPrompt: string
+): Promise<NeuralImageResult | null> {
+  const negativePrompt =
+    isFullBodyActionPrompt(rawPrompt) && !FANTASY_GENRE_REGEX.test(rawPrompt)
+      ? ACTION_FULL_BODY_NEGATIVE_PROMPT
+      : PORTRAIT_NEGATIVE_PROMPT;
+  const preferredModels = pickAiHordeModels(style, rawPrompt);
+
+  const primaryAttempt = await submitAndPollAiHorde(
+    diffusionPrompt,
+    negativePrompt,
+    aspectRatio,
+    seed,
+    preferredModels
+  );
+  if (primaryAttempt) return primaryAttempt;
+
+  // If the preferred model list had no available workers, retry once on the open worker pool
+  return submitAndPollAiHorde(diffusionPrompt, negativePrompt, aspectRatio, seed);
+}
+
+/**
  * Generates a real, high-quality neural diffusion image for ANY user prompt
  * using 100% free, zero-API-key open neural engines (Pollinations.AI -> AI Horde failover).
  * Attaches `rasterImageDataUrl` and `neuralProvider` onto the returned SceneBlueprint.
  */
 export async function generateFreeNeuralImageForBlueprint(
   fallback: SceneBlueprint,
-  variationHint?: string
+  variationHint?: string,
+  preferProvider: 'auto' | 'pollinations' | 'aihorde' = 'auto'
 ): Promise<{ blueprint: SceneBlueprint; enhanced: boolean; provider?: string }> {
   const diffusionPrompt = buildDiffusionPrompt(fallback.prompt, fallback.style, variationHint);
+
+  // If caller requests AI Horde directly (used for coherent multi-shot storyboard keyframes), skip Pollinations cooldown sleep
+  if (preferProvider === 'aihorde') {
+    const hordeFirst = await generateWithAiHorde(
+      diffusionPrompt,
+      fallback.aspectRatio,
+      fallback.seed,
+      fallback.style,
+      fallback.prompt
+    );
+    if (hordeFirst) {
+      return {
+        blueprint: {
+          ...fallback,
+          customSvg: undefined,
+          rasterImageDataUrl: hordeFirst.imageDataUrl,
+          neuralProvider: hordeFirst.provider,
+        },
+        enhanced: true,
+        provider: hordeFirst.provider,
+      };
+    }
+    // Fall back to Pollinations only if AI Horde failed and cooldown isn't blocking
+    if (Date.now() >= pollinationsCooldownUntilMs) {
+      const pollBackup = await generateWithPollinations(
+        diffusionPrompt,
+        fallback.aspectRatio,
+        fallback.seed
+      );
+      if (pollBackup) {
+        return {
+          blueprint: {
+            ...fallback,
+            customSvg: undefined,
+            rasterImageDataUrl: pollBackup.imageDataUrl,
+            neuralProvider: pollBackup.provider,
+          },
+          enhanced: true,
+          provider: pollBackup.provider,
+        };
+      }
+    }
+    return { blueprint: fallback, enhanced: false };
+  }
 
   // 1. Primary: Pollinations.AI (Sana diffusion, ~5s, up to 1024px)
   const pollinationsResult = await generateWithPollinations(
@@ -356,7 +464,9 @@ export async function generateFreeNeuralImageForBlueprint(
   const hordeResult = await generateWithAiHorde(
     diffusionPrompt,
     fallback.aspectRatio,
-    fallback.seed
+    fallback.seed,
+    fallback.style,
+    fallback.prompt
   );
   if (hordeResult) {
     return {

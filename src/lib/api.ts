@@ -407,6 +407,7 @@ export async function generateMediaBlueprintApi(payload: {
   engine?: EngineMode;
   ambientAudio?: boolean;
   variationHint?: string;
+  preferProvider?: 'auto' | 'pollinations' | 'aihorde';
 }): Promise<{
   kind: 'image' | 'video';
   blueprint: SceneBlueprint;
@@ -503,7 +504,9 @@ export async function streamPlaygroundRun(
     systemInstruction: string;
     turns: Array<{ role: 'user' | 'model'; content: string }>;
     temperature: number;
+    topP?: number;
     maxOutputTokens: number;
+    stopSequences?: string[];
     thinkingLevel: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
     includeThoughts: boolean;
     responseFormat: 'text' | 'json';

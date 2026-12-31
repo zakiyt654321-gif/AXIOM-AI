@@ -45,3 +45,28 @@ test('normalizePlaygroundTurns filters blank turns and maps model role to assist
     { role: 'assistant', content: 'Follow up' },
   ]);
 });
+
+test('buildPlaygroundCodeSnippet supports Claude and Gemini REST protocols with topP and stop sequences', () => {
+  const base = {
+    baseUrl: 'https://example.com',
+    modelSlug: 'axiom-1-pro',
+    systemInstruction: 'Be concise.',
+    temperature: 0.3,
+    topP: 0.85,
+    maxOutputTokens: 512,
+    stopSequences: ['END'],
+    responseFormat: 'json' as const,
+    turns: [{ role: 'user' as const, content: 'Hi' }],
+  };
+
+  const claude = buildPlaygroundCodeSnippet('curl', { ...base, protocol: 'claude' });
+  assert.match(claude, /\/v1\/messages/);
+  assert.match(claude, /"stop_sequences"/);
+  assert.match(claude, /"top_p": 0\.85/);
+
+  const gemini = buildPlaygroundCodeSnippet('javascript', { ...base, protocol: 'gemini' });
+  assert.match(gemini, /\/v1beta\/models\/axiom-1-pro:generateContent/);
+  assert.match(gemini, /"responseMimeType": "application\/json"/);
+  assert.match(gemini, /"stopSequences"/);
+});
+

@@ -3,13 +3,17 @@ import { Download, ExternalLink, Film, Loader2, Pause, Play } from 'lucide-react
 import type { ChatMessageMedia } from '../types';
 import { getDimensionsForAspectRatio } from '../shared/mediaEngine';
 import {
-  drawCustomSvgSceneFrame,
   drawSceneFrame,
   loadBlueprintArtworkImage,
   recordBlueprintToWebmVideo,
   renderBlueprintToPngDataUrl,
   renderBlueprintToPngDataUrlAsync,
 } from '../lib/canvasMediaRenderer';
+import {
+  drawMultiShotStoryboardFrame,
+  drawSingleImageKineticFrame,
+  preloadStoryboardShots,
+} from '../lib/videoStoryboardRenderer';
 
 interface InlineMediaCardProps {
   media: ChatMessageMedia;
@@ -94,17 +98,23 @@ export function InlineMediaCard({
     canvas.height = dims.height;
 
     const durationMs = Math.max(1, media.durationSec ?? media.blueprint.durationSec ?? 5) * 1000;
+    const hasStoryboardFrames = Boolean(
+      media.blueprint.videoFrames?.some((f) => Boolean(f.imageDataUrl))
+    );
     const hasArtwork = Boolean(media.blueprint.rasterImageDataUrl || media.blueprint.customSvg);
     let rafId = 0;
     let cancelled = false;
+    let loadedShots: Awaited<ReturnType<typeof preloadStoryboardShots>> = [];
     let artworkImg: HTMLImageElement | null = null;
     const started = performance.now();
 
     const drawCurrentFrame = (now: number) => {
       const progress = isPlaying ? ((now - started) % durationMs) / durationMs : 0.22;
-      if (artworkImg) {
-        drawCustomSvgSceneFrame(ctx, artworkImg, media.blueprint, dims.width, dims.height, progress, true);
-      } else if (!hasArtwork) {
+      if (loadedShots.length > 0) {
+        drawMultiShotStoryboardFrame(ctx, loadedShots, media.blueprint, dims.width, dims.height, progress);
+      } else if (artworkImg) {
+        drawSingleImageKineticFrame(ctx, artworkImg, media.blueprint, dims.width, dims.height, progress);
+      } else if (!hasArtwork && !hasStoryboardFrames) {
         drawSceneFrame(ctx, media.blueprint, dims.width, dims.height, progress);
       }
     };
@@ -117,7 +127,16 @@ export function InlineMediaCard({
       }
     };
 
-    if (hasArtwork) {
+    if (hasStoryboardFrames) {
+      preloadStoryboardShots(media.blueprint.videoFrames).then((shots) => {
+        if (cancelled) return;
+        loadedShots = shots;
+        drawCurrentFrame(performance.now());
+        if (isPlaying) {
+          rafId = requestAnimationFrame(renderTick);
+        }
+      });
+    } else if (hasArtwork) {
       loadBlueprintArtworkImage(media.blueprint).then((img) => {
         if (cancelled) return;
         artworkImg = img;
@@ -199,7 +218,12 @@ export function InlineMediaCard({
 
       <div className="px-3.5 py-2.5 bg-white border-t border-[#E4E7EC] flex flex-wrap items-center justify-between gap-2">
         <div className="text-[11px] text-[#64748B] font-mono tabular-nums truncate">
-          {media.kind === 'video' ? 'WebM Video' : 'PNG Image'} · {media.style} · {media.aspectRatio}
+          {media.kind === 'video'
+            ? media.blueprint.videoFrames && media.blueprint.videoFrames.length > 1
+              ? `${media.blueprint.videoFrames.length}-Shot Storyboard WebM`
+              : 'WebM Video'
+            : 'PNG Image'}{' '}
+          · {media.style} · {media.aspectRatio}
           {media.kind === 'video' ? ` · ${media.durationSec ?? media.blueprint.durationSec}s` : ''} · Seed{' '}
           {media.seed} · {media.engine === 'cloud' ? 'Free Cloud' : 'Local Engine'}
         </div>

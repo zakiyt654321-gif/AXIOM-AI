@@ -38,6 +38,10 @@ test('buildDiffusionPrompt combines cleaned subject, chosen style modifiers, and
   );
   assert.ok(watercolor.includes('watercolor painting'));
   assert.ok(watercolor.includes('Dramatic low-angle framing'));
+
+  const walking = buildDiffusionPrompt('A man walking', 'editorial');
+  assert.ok(walking.includes('full-body wide shot'));
+  assert.ok(!walking.includes('head-and-shoulders portrait'));
 });
 
 test('getNeuralDimensions enforces multiples of 64 within anonymous 0-kudos budget for AI Horde', () => {

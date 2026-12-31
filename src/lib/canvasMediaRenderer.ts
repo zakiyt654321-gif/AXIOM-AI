@@ -1,5 +1,10 @@
 import type { MediaQuality, SceneBlueprint, SceneElementKind } from '../types';
 import { createSeededRandom, getDimensionsForAspectRatio, normalizeVideoDuration } from '../shared/mediaEngine';
+import {
+  drawMultiShotStoryboardFrame,
+  drawSingleImageKineticFrame,
+  preloadStoryboardShots,
+} from './videoStoryboardRenderer';
 
 export interface EncodedWebmResult {
   blobUrl: string | null;
@@ -1496,6 +1501,176 @@ function drawHeroSubject(
       break;
     }
 
+    case 'person': {
+      const lower = (blueprint.prompt || '').toLowerCase();
+      const isRunning = /\b(running|run|runs|jogging|jog|sprinting)\b/.test(lower);
+      const isWoman = /\b(woman|women|girl|lady)\b/.test(lower);
+      const s = Math.min(w, h) / 560;
+      const groundY = horizonY + (h - horizonY) * 0.56;
+
+      // Smooth scrolling sidewalk curb & streetlamps so the viewer genuinely feels continuous forward motion
+      ctx.save();
+      ctx.fillStyle = style === 'blueprint' ? 'rgba(15, 42, 78, 0.55)' : hexToRgba(palette.secondary, 0.35);
+      ctx.fillRect(0, groundY - 20 * s, w, 24 * s);
+      ctx.fillStyle = style === 'blueprint' ? 'rgba(11, 37, 69, 0.72)' : hexToRgba(palette.ground, 0.78);
+      ctx.fillRect(0, groundY + 4 * s, w, h - (groundY + 4 * s));
+
+      const cycles = isRunning ? 3 : 2;
+      const scrollPx = (t * w * (isRunning ? 1.4 : 0.8)) % 140;
+      ctx.strokeStyle = strokeOnly ? hexToRgba(palette.primary, 0.45) : 'rgba(255,255,255,0.16)';
+      ctx.lineWidth = 2 * s;
+      for (let sx = -140; sx < w + 140; sx += 140) {
+        const px = sx - scrollPx;
+        ctx.beginPath();
+        ctx.moveTo(px, groundY - 18 * s);
+        ctx.lineTo(px - 22 * s, groundY + 4 * s);
+        ctx.stroke();
+      }
+      // Passing streetlamps
+      const lampScroll = (t * w * (isRunning ? 0.9 : 0.5)) % 360;
+      for (let lx = -360; lx < w + 360; lx += 360) {
+        const px = lx - lampScroll;
+        const poleTop = groundY - 190 * s;
+        ctx.strokeStyle = strokeOnly ? hexToRgba(palette.primary, 0.5) : 'rgba(30,41,59,0.58)';
+        ctx.lineWidth = 4 * s;
+        ctx.beginPath();
+        ctx.moveTo(px, groundY - 16 * s);
+        ctx.lineTo(px, poleTop);
+        ctx.lineTo(px + 20 * s, poleTop);
+        ctx.stroke();
+        const lampGlow = ctx.createRadialGradient(px + 20 * s, poleTop + 4 * s, 2 * s, px + 20 * s, poleTop + 4 * s, 32 * s);
+        lampGlow.addColorStop(0, 'rgba(254, 240, 138, 0.55)');
+        lampGlow.addColorStop(1, 'rgba(254, 240, 138, 0)');
+        ctx.fillStyle = lampGlow;
+        ctx.beginPath();
+        ctx.arc(px + 20 * s, poleTop + 4 * s, 32 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Articulated full-body walking cycle (phase-locked loop across [0, 1])
+      const walkPhase = t * Math.PI * 2 * cycles;
+      const strideX = w * 0.5 + Math.sin(t * Math.PI * 2) * (w * 0.08);
+      const bob = Math.abs(Math.sin(walkPhase)) * (isRunning ? 14 : 7) * s;
+      const lean = isRunning ? 0.19 : 0.06;
+      const hipY = groundY - 96 * s - bob;
+
+      // Ground contact shadow
+      ctx.save();
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.beginPath();
+      ctx.ellipse(strideX, groundY + 2 * s, (38 - bob * 0.7) * s, 9 * s, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      const coatColor = strokeOnly ? palette.primary : isWoman ? palette.accent : '#1E293B';
+      const legBackColor = strokeOnly ? palette.secondary : '#0F172A';
+      const legFrontColor = strokeOnly ? palette.primary : '#334155';
+      const skinColor = strokeOnly ? palette.primary : '#E8C4A2';
+      const hairColor = strokeOnly ? palette.primary : '#111827';
+      const shoeColor = strokeOnly ? palette.accent : '#E2E8F0';
+
+      const drawLeg = (angleOffset: number, color: string) => {
+        const swing = Math.sin(walkPhase + angleOffset) * (isRunning ? 0.68 : 0.48);
+        const kneeBend = Math.max(0.08, Math.sin(walkPhase + angleOffset + 0.9) * (isRunning ? 0.85 : 0.42) + 0.16);
+        const thighLen = 48 * s;
+        const calfLen = 46 * s;
+        const kneeX = strideX + Math.sin(swing) * thighLen;
+        const kneeY = hipY + Math.cos(swing) * thighLen;
+        const shinAngle = swing - kneeBend;
+        const footX = kneeX + Math.sin(shinAngle) * calfLen;
+        const footY = Math.min(groundY, kneeY + Math.cos(shinAngle) * calfLen);
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 17 * s;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(strideX, hipY);
+        ctx.lineTo(kneeX, kneeY);
+        ctx.lineTo(footX, footY);
+        ctx.stroke();
+
+        // Shoe
+        ctx.fillStyle = shoeColor;
+        ctx.beginPath();
+        ctx.ellipse(footX + 7 * s, footY + 2 * s, 14 * s, 6.5 * s, 0.08, 0, Math.PI * 2);
+        ctx.fill();
+      };
+
+      const drawArm = (angleOffset: number, color: string) => {
+        const shoulderX = strideX + Math.sin(lean) * 62 * s;
+        const shoulderY = hipY - 62 * s;
+        const swing = Math.sin(walkPhase + angleOffset) * (isRunning ? 0.72 : 0.45);
+        const upperLen = 36 * s;
+        const foreLen = 32 * s;
+        const elbowX = shoulderX + Math.sin(swing) * upperLen;
+        const elbowY = shoulderY + Math.cos(swing) * upperLen;
+        const foreAngle = swing + (isRunning ? 0.95 : 0.42);
+        const handX = elbowX + Math.sin(foreAngle) * foreLen;
+        const handY = elbowY + Math.cos(foreAngle) * foreLen;
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 12 * s;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(shoulderX, shoulderY);
+        ctx.lineTo(elbowX, elbowY);
+        ctx.lineTo(handX, handY);
+        ctx.stroke();
+
+        ctx.fillStyle = skinColor;
+        ctx.beginPath();
+        ctx.arc(handX, handY, 6 * s, 0, Math.PI * 2);
+        ctx.fill();
+      };
+
+      // Back arm & back leg
+      drawArm(0, hexToRgba(coatColor, 0.85));
+      drawLeg(Math.PI, legBackColor);
+
+      // Torso jacket with subtle forward lean
+      ctx.save();
+      ctx.translate(strideX, hipY);
+      ctx.rotate(lean);
+      ctx.beginPath();
+      ctx.roundRect(-19 * s, -72 * s, 38 * s, 78 * s, 12 * s);
+      fillOrStroke(coatColor);
+      // Scarf / collar accent
+      if (!strokeOnly) {
+        ctx.fillStyle = palette.accent;
+        ctx.fillRect(-13 * s, -70 * s, 26 * s, 12 * s);
+      }
+      // Neck & head
+      ctx.fillStyle = skinColor;
+      ctx.fillRect(-6 * s, -84 * s, 12 * s, 16 * s);
+      ctx.beginPath();
+      ctx.arc(2 * s, -104 * s, 21 * s, 0, Math.PI * 2);
+      fillOrStroke(skinColor);
+      // Hair silhouette
+      ctx.beginPath();
+      ctx.arc(0, -111 * s, 22 * s, Math.PI * 0.92, Math.PI * 2.08);
+      if (isWoman) {
+        ctx.lineTo(-18 * s, -84 * s);
+      }
+      ctx.closePath();
+      fillOrStroke(hairColor);
+      // Simple eye
+      if (!strokeOnly) {
+        ctx.fillStyle = '#0F172A';
+        ctx.beginPath();
+        ctx.arc(13 * s, -106 * s, 2.6 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Front leg & front arm
+      drawLeg(0, legFrontColor);
+      drawArm(Math.PI, coatColor);
+      break;
+    }
+
     default:
       break;
   }
@@ -1927,6 +2102,7 @@ export function drawSceneFrame(
     'flower',
     'crystal',
     'bird',
+    'person',
     'abstract',
   ];
   const centeredHeroSet = new Set<SceneElementKind>([
@@ -2174,15 +2350,22 @@ export async function recordBlueprintToWebmVideo(
     };
   }
 
-  // Preload free neural raster image or bespoke custom SVG if present
-  const artworkImg = await loadBlueprintArtworkImage(blueprint);
+  // Preload multi-shot storyboard frames (preferred) or single raster/SVG artwork
+  const storyboardShots = await preloadStoryboardShots(blueprint.videoFrames);
+  const artworkImg = storyboardShots.length === 0 ? await loadBlueprintArtworkImage(blueprint) : null;
+
+  const drawVideoAt = (progress01: number) => {
+    if (storyboardShots.length > 0) {
+      drawMultiShotStoryboardFrame(ctx, storyboardShots, blueprint, width, height, progress01);
+    } else if (artworkImg) {
+      drawSingleImageKineticFrame(ctx, artworkImg, blueprint, width, height, progress01);
+    } else {
+      drawSceneFrame(ctx, blueprint, width, height, progress01);
+    }
+  };
 
   // Render poster frame first
-  if (artworkImg) {
-    drawCustomSvgSceneFrame(ctx, artworkImg, blueprint, width, height, 0.15, true);
-  } else {
-    drawSceneFrame(ctx, blueprint, width, height, 0.15);
-  }
+  drawVideoAt(0.15);
   const posterDataUrl = canvas.toDataURL('image/png');
 
   const mimeType = pickSupportedWebmMimeType();
@@ -2316,11 +2499,7 @@ export async function recordBlueprintToWebmVideo(
       if (stopped) return;
       const elapsed = performance.now() - startPerf;
       const progress = clamp(elapsed / durationMs, 0, 1);
-      if (artworkImg) {
-        drawCustomSvgSceneFrame(ctx, artworkImg, blueprint, width, height, progress, true);
-      } else {
-        drawSceneFrame(ctx, blueprint, width, height, progress);
-      }
+      drawVideoAt(progress);
       onProgress?.(Math.min(99, Math.round(progress * 100)));
 
       if (elapsed >= durationMs) {
